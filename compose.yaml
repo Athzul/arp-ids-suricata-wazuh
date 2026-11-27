@@ -1,0 +1,115 @@
+name: arp-ids-suricata-wazuh-lab
+
+services:
+  victim:
+    image: nicolaka/netshoot:latest
+    container_name: arp-ids-victim
+    entrypoint: ["sleep", "infinity"]
+    cap_add: [NET_ADMIN, NET_RAW]
+    mac_address: "02:42:ac:1c:00:0a"
+    networks:
+      suricata-net:
+        ipv4_address: 172.28.0.10
+
+  attacker:
+    build: ./attacker
+    image: arp-ids-suricata-wazuh-lab-attacker:latest
+    container_name: arp-ids-attacker
+    entrypoint: ["sleep", "infinity"]
+    cap_add: [NET_ADMIN, NET_RAW]
+    mac_address: "02:42:ac:1c:00:14"
+    volumes:
+      - ./attacker:/app
+      - ./evidence:/evidence
+    networks:
+      suricata-net:
+        ipv4_address: 172.28.0.20
+
+  server-a:
+    build: ./server
+    image: arp-ids-suricata-wazuh-lab-server:latest
+    container_name: arp-ids-server
+    command: [--server-id, server-a, --active]
+    cap_add: [NET_ADMIN, NET_RAW]
+    environment:
+      HMAC_SECRET: "demo-hmac-secret-local-only"
+    mac_address: "02:42:ac:1c:00:1e"
+    networks:
+      suricata-net:
+        ipv4_address: 172.28.0.30
+
+  victim-client:
+    build: ./victim
+    image: arp-ids-suricata-wazuh-lab-victim-client:latest
+    container_name: arp-ids-victim-client
+    network_mode: "service:victim"
+    environment:
+      HMAC_SECRET: "demo-hmac-secret-local-only"
+      CLIENT_LOG: "/var/log/victim-app.json"
+      DUMMY_USERNAME: "${DUMMY_USERNAME:-demo_user}"
+      DUMMY_PASSWORD: "${DUMMY_PASSWORD:-DummyPass123!}"
+    volumes:
+      - ./logs:/var/log
+      - ./config:/var/lib/arp-ids:ro
+    depends_on: [victim]
+
+  suricata:
+    image: jasonish/suricata:8.0.7
+    container_name: arp-ids-suricata
+    user: "0:0"
+    depends_on: [victim, server-a]
+    network_mode: "service:victim"
+    cap_add: [NET_ADMIN, NET_RAW]
+    volumes:
+      - ./suricata/suricata.yaml:/etc/suricata/suricata.yaml:ro
+      - ./logs:/var/log/suricata
+    entrypoint: [suricata]
+    command: [-c, /etc/suricata/suricata.yaml, --af-packet, -i, eth0]
+
+  victim-monitor:
+    image: nicolaka/netshoot:latest
+    container_name: arp-ids-victim-monitor
+    user: "0:0"
+    depends_on: [victim, server-a]
+    network_mode: "service:victim"
+    cap_add: [NET_ADMIN]
+    environment:
+      ARP_MONITOR_TEST_ID: "${ARP_MONITOR_TEST_ID:-stage2-monitor}"
+      ARP_MONITOR_OUTPUT: "/var/log/victim-arp.json"
+    volumes:
+      - ./monitor/victim-arp-monitor.sh:/usr/local/bin/victim-arp-monitor.sh:ro
+      - ./logs:/var/log
+      - ./config:/var/lib/arp-ids:ro
+    entrypoint: [/bin/sh, /usr/local/bin/victim-arp-monitor.sh]
+
+  control-node:
+    build: ./control-node
+    image: arp-ids-suricata-wazuh-lab-control-node:latest
+    container_name: arp-ids-control-node
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./scripts/arp-isolate.py:/var/ossec/active-response/bin/arp-isolate.py:ro
+      - ./scripts/arp-isolate.py:/usr/local/bin/arp-isolate.py:ro
+      - ./config:/var/lib/arp-ids:ro
+      - ./logs:/var/log
+    environment:
+      ARP_IDS_MODE: "${ARP_IDS_MODE:-ENFORCE}"
+
+  evebox:
+    image: jasonish/evebox:latest
+    container_name: arp-ids-evebox
+    restart: unless-stopped
+    command: ["/bin/evebox", "server", "--no-auth", "--no-tls", "--sqlite", "--input", "/var/log/suricata/eve.json", "--host", "0.0.0.0", "--port", "5636"]
+    ports:
+      - "127.0.0.1:5636:5636"
+    volumes:
+      - ./logs/eve.json:/var/log/suricata/eve.json:ro
+
+networks:
+  suricata-net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24

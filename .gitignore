@@ -1,0 +1,18 @@
+# Rahasia & sertifikat
+.env
+wazuh-docker/single-node/.env
+wazuh-docker/single-node/config/wazuh_indexer_ssl_certs/*
+*.pem
+*.key
+
+# Output runtime simulasi
+evidence/
+logs/
+
+# Python & artefak build
+__pycache__/
+*.pyc
+.venv/
+build/
+dist/
+*.spec

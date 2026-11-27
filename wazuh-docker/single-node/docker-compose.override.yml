@@ -1,0 +1,34 @@
+services:
+  wazuh.manager:
+    volumes:
+      - ./config/wazuh_cluster/local_rules.xml:/var/ossec/etc/rules/local_rules.xml:ro
+      - ./config/wazuh_cluster/wazuh_manager.conf:/wazuh-config-mount/etc/ossec.conf:ro
+      - ./config/wazuh_cluster/lists/authorized-mac:/var/ossec/etc/lists/authorized-mac:rw
+      - ./config/wazuh_cluster/lists/authorized-mac.cdb:/var/ossec/etc/lists/authorized-mac.cdb:rw
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ../../scripts/arp-isolate.py:/var/ossec/active-response/bin/arp-isolate.py:ro
+      - ../../config:/var/lib/arp-ids:ro
+      - ../../logs:/var/log:rw
+
+  wazuh.agent:
+    image: wazuh/wazuh-agent:4.14.9
+    hostname: arp-ids-log-agent
+    restart: always
+    environment:
+      WAZUH_MANAGER_SERVER: wazuh.manager
+    depends_on:
+      - wazuh.manager
+    volumes:
+      - ../wazuh-agent/config/wazuh-agent-conf:/wazuh-config-mount/etc/ossec.conf:ro
+      - ../../logs/eve.json:/var/log/arp-ids/eve.json:ro
+      - ../../logs/victim-arp.json:/var/log/arp-ids/victim-arp.json:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ../../scripts/arp-isolate.py:/var/ossec/active-response/bin/arp-isolate.py:ro
+      - ../../config:/var/lib/arp-ids:ro
+      - ../../logs:/var/log:rw
+      - wazuh-agent-etc:/var/ossec/etc
+      - wazuh-agent-queue:/var/ossec/queue
+
+volumes:
+  wazuh-agent-etc:
+  wazuh-agent-queue:

@@ -1,0 +1,12 @@
+{
+  "authorizations": [
+    {
+      "test_id": "server-a-initial",
+      "service_ip": "172.28.0.30",
+      "old_mac": "02:42:ac:1c:00:1e",
+      "new_mac": "02:42:ac:1c:00:1e",
+      "valid_from": "2026-01-01T00:00:00Z",
+      "valid_until": "2030-01-01T00:00:00Z"
+    }
+  ]
+}

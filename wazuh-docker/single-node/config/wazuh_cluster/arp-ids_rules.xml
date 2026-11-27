@@ -1,0 +1,25 @@
+<group name="arp_ids,">
+  <rule id="100500" level="3">
+    <decoded_as>json</decoded_as>
+    <match>arp</match>
+    <description>Suricata ARP telemetry received</description>
+  </rule>
+
+  <rule id="100501" level="10">
+    <decoded_as>json</decoded_as>
+    <match>untrusted_arp_mapping</match>
+    <description>Untrusted victim ARP mapping observed</description>
+  </rule>
+
+  <rule id="100502" level="2">
+    <decoded_as>json</decoded_as>
+    <match>neighbor_observation</match>
+    <description>Victim ARP baseline observation received</description>
+  </rule>
+
+  <rule id="100503" level="2">
+    <decoded_as>json</decoded_as>
+    <match>neighbor_change</match>
+    <description>Victim ARP mapping restored or changed to trusted state</description>
+  </rule>
+</group>

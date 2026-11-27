@@ -1,0 +1,37 @@
+%YAML 1.1
+---
+vars:
+  address-groups:
+    HOME_NET: "[172.28.0.0/24]"
+    EXTERNAL_NET: "!$HOME_NET"
+
+default-log-level: notice
+classification-file: /etc/suricata.dist/classification.config
+reference-config-file: /etc/suricata.dist/reference.config
+threshold-file: /etc/suricata.dist/threshold.config
+
+outputs:
+  - eve-log:
+      enabled: yes
+      filetype: regular
+      filename: eve.json
+      community-id: false
+      types:
+        - arp
+
+af-packet:
+  - interface: eth0
+    cluster-id: 101
+    cluster-type: cluster_flow
+    defrag: no
+    use-mmap: yes
+    checksum-checks: kernel
+
+logging:
+  default-log-level: notice
+  outputs:
+    - console:
+        enabled: yes
+    - file:
+        enabled: yes
+        filename: /var/log/suricata/suricata.log

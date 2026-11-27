@@ -1,0 +1,38 @@
+{
+  "service_ip": "172.28.0.30",
+  "active_server": "server-a",
+  "trusted_mac": "02:42:ac:1c:00:1e",
+  "assets": [
+    {
+      "asset_id": "server-a",
+      "hostname": "arp-ids-server",
+      "ip_address": "172.28.0.30",
+      "service_ip": "172.28.0.30",
+      "mac_address": "02:42:ac:1c:00:1e",
+      "role": "server",
+      "criticality": "high",
+      "active": true,
+      "trusted": true
+    },
+    {
+      "asset_id": "victim",
+      "hostname": "arp-ids-victim",
+      "ip_address": "172.28.0.10",
+      "mac_address": "02:42:ac:1c:00:0a",
+      "role": "victim",
+      "criticality": "high",
+      "active": true,
+      "trusted": true
+    },
+    {
+      "asset_id": "attacker",
+      "hostname": "arp-ids-attacker",
+      "ip_address": "172.28.0.20",
+      "mac_address": "02:42:ac:1c:00:14",
+      "role": "authorized-test-attacker",
+      "criticality": "low",
+      "active": true,
+      "trusted": false
+    }
+  ]
+}

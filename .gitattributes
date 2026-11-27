@@ -1,0 +1,12 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.xml text eol=lf
+*.conf text eol=lf
+wazuh-agent-conf text eol=lf
+authorized-mac text eol=lf
+*.cdb binary
+*.pcap binary
+*.pdf binary
