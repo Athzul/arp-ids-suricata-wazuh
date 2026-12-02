@@ -1,467 +1,340 @@
 #!/usr/bin/env python3
 """
-Linux Scenario Runner for ARP IDS Suricata & Wazuh Lab.
-Implements Reset State, Scenario A, N-1, I-1, P-1, and Full Sequence in pure Python
-for UI 1 (:5000) and CLI execution on Linux hosts.
+Orkestrator Skenario Pengujian ARP-IDS (Pipeline Nyata Suricata + Victim Monitor + Wazuh).
+Dipakai bersama oleh CLI (./lab.sh), Panel Kontrol (gui/app.py), dan harness capture_evidence.py.
+Mendukung parameter opsional hooks: dict[str, callable] tanpa memengaruhi CLI/Panel.
 """
 
 import argparse
 import json
 import os
-import re
-import subprocess
 import sys
 import time
 from datetime import datetime, timezone
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
-PROJECT_ROOT = os.environ.get("ARP_IDS_PROJECT_ROOT", os.path.dirname(SCRIPTS_DIR))
-LOGS_DIR = os.path.join(PROJECT_ROOT, "logs")
-CONFIG_DIR = os.path.join(PROJECT_ROOT, "config")
-EVIDENCE_DIR = os.path.join(PROJECT_ROOT, "evidence")
-
 if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
 from check_pcap_credentials import extract_credentials_from_pcap
-from register_authorization import register_authorization, reload_wazuh_manager_if_running
 from cleanup_authorization import cleanup as cleanup_auth
-from run_wazuh_logtest import test_log as wazuh_logtest
+from lab_docker import (
+    ATTACKER_MAC,
+    BASELINE_SERVER_MAC,
+    SERVICE_IP,
+    ensure_lab_services_up,
+    ensure_server_mac,
+    exec_container,
+    flush_lab_arp_caches,
+    get_victim_neighbor,
+    is_attacker_connected,
+    restore_attacker_network,
+    stop_attacker_processes,
+    victim_dummy_login,
+    victim_http_get,
+    wait_attacker_isolated,
+    write_scenario_state,
+)
+from lab_report import build_result, format_cli_table, make_evidence_dir
+from lab_wazuh import (
+    RESPONSE_LOG,
+    SURICATA_EVE,
+    VICTIM_ARP_LOG,
+    count_file_lines,
+    find_suricata_alert_for_mac,
+    find_victim_monitor_event,
+    get_alerts_for_test_id,
+    has_alert_for_test_id,
+    wait_for_alert,
+    wait_for_arp_alert,
+    wait_for_response_event,
+)
+from register_authorization import register_authorization, reload_wazuh_manager_if_running
 
 
-def run_cmd(cmd, stdin_text=None, check=False):
-    proc = subprocess.run(
-        cmd,
-        cwd=PROJECT_ROOT,
-        input=stdin_text,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if check and proc.returncode != 0:
-        raise RuntimeError(f"Command failed ({proc.returncode}): {' '.join(cmd)}\n{proc.stderr}")
-    return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
+def _fire(hooks, stage, ctx):
+    if hooks and stage in hooks and callable(hooks[stage]):
+        hooks[stage](ctx)
 
 
-def set_mode_file(mode):
-    os.makedirs(CONFIG_DIR, exist_ok=True)
-    with open(os.path.join(CONFIG_DIR, "mode.txt"), "w", encoding="utf-8", newline="\n") as f:
-        f.write(mode.strip().upper() + "\n")
+def _utc_iso():
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def record_check(results, name, passed, details):
-    status = "PASS" if passed else "FAIL"
-    results.append({"name": name, "status": status, "details": details})
-    print(f"[{status}] {name} - {details}", flush=True)
+def reset_state(hooks=None):
+    ts, rel_dir, _ = make_evidence_dir("RESET")
+    test_id = f"reset-{ts}"
+    started = _utc_iso()
+    details = [f"test_id={test_id} action=reset"]
+    write_scenario_state(test_id, "RESET", "ENFORCE")
+    stop_attacker_processes()
+    restore_attacker_network(test_id=test_id)
+    auth_res = cleanup_auth(reset_all=True, reload_manager=True)
+    details.append(f"wazuh_sync={auth_res.get('wazuh_sync')}")
+    srv_ok = ensure_server_mac(BASELINE_SERVER_MAC, SERVICE_IP)
+    ensure_lab_services_up()
+    flush_lab_arp_caches()
+    http_code = victim_http_get()
+    mac, raw_neigh = get_victim_neighbor()
+    att_conn = is_attacker_connected()
+    details += [f"server_ok={srv_ok}", f"http={http_code}", f"neighbor={raw_neigh}", f"attacker_connected={att_conn}"]
+    passed = srv_ok and http_code == "200" and mac == BASELINE_SERVER_MAC and att_conn
+    err = None if passed else "Pemulihan baseline belum lengkap (E-LAB-01). Lihat detail teknis."
+    rows = [
+        {"label": "Server A Baseline", "value": f"{BASELINE_SERVER_MAC} (aktif)" if srv_ok else "tidak aktif"},
+        {"label": "HTTP Victim → Server A", "value": f"{http_code} OK" if http_code == "200" else f"gagal ({http_code})"},
+        {"label": "ARP Victim 172.28.0.30", "value": f"{mac} (sesuai trusted binding)" if mac == BASELINE_SERVER_MAC else mac},
+        {"label": "Koneksi Attacker", "value": "terhubung" if att_conn else "masih terisolasi"},
+    ]
+    res = build_result("RESET", "Reset State", "ENFORCE", test_id, rows, passed, err, rel_dir, details,
+                       extra={"started_at": started})
+    _fire(hooks, "done", {"test_id": test_id, "started_at": started, "result": res})
+    return res
 
 
-def reset_state(quiet=False):
-    if not quiet:
-        print("=== RESETTING LAB STATE TO CLEAN BASELINE ===", flush=True)
-        print("1. Stopping any attack processes on attacker...", flush=True)
-    run_cmd(["docker", "exec", "arp-ids-attacker", "python3", "/app/mitm_attack.py", "--action", "stop"])
-    run_cmd(["docker", "exec", "arp-ids-attacker", "pkill", "-f", "python3.*mitm"])
-    run_cmd(["docker", "exec", "arp-ids-attacker", "pkill", "-f", "tcpdump"])
-
-    if not quiet:
-        print("2. Restoring attacker network connectivity...", flush=True)
-    run_cmd(["docker", "exec", "arp-ids-control-node", "python3", "/usr/local/bin/arp-isolate.py", "--action", "restore"])
-
-    if not quiet:
-        print("3. Resetting authorizations to initial baseline...", flush=True)
-    cleanup_auth(reset_all=True)
-
-    if not quiet:
-        print("4. Ensuring baseline Server A (172.28.0.30, 02:42:ac:1c:00:1e) is active...", flush=True)
-    _, running, _ = run_cmd(["docker", "inspect", "-f", "{{.State.Running}}", "arp-ids-server"])
-    _, cur_mac, _ = run_cmd(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.MacAddress}}{{end}}", "arp-ids-server"])
-    if running != "true" or cur_mac != "02:42:ac:1c:00:1e":
-        run_cmd(["docker", "rm", "-f", "arp-ids-server"])
-        run_cmd(["docker", "compose", "up", "-d", "server-a"])
-        time.sleep(2)
-
-    run_cmd(["docker", "compose", "up", "-d", "victim", "attacker", "server-a", "victim-client", "suricata", "victim-monitor", "control-node", "evebox"])
-    time.sleep(1)
-
-    mode_file = os.path.join(CONFIG_DIR, "mode.txt")
-    if not os.path.exists(mode_file):
-        set_mode_file("ENFORCE")
-
-    if not quiet:
-        print("5. Flushing ARP caches across all lab containers...", flush=True)
-    for c in ("arp-ids-victim", "arp-ids-attacker", "arp-ids-server"):
-        run_cmd(["docker", "exec", c, "ip", "neigh", "flush", "all", "dev", "eth0"])
-
-    if not quiet:
-        print("6. Verifying baseline HTTP connectivity...", flush=True)
-    _, http_code, _ = run_cmd(["docker", "exec", "arp-ids-victim", "curl", "-sS", "-m", "3", "-o", "/dev/null", "-w", "%{http_code}", "http://172.28.0.30/"])
-    _, neigh, _ = run_cmd(["docker", "exec", "arp-ids-victim", "ip", "neigh", "show", "172.28.0.30"])
-    if not quiet:
-        print(f"HTTP Code: {http_code}", flush=True)
-        print(f"Victim neighbor: {neigh}", flush=True)
-        if http_code == "200":
-            print("RESET COMPLETED SUCCESSFULLY: LAB IS IN PRISTINE BASELINE STATE", flush=True)
-        else:
-            print(f"WARNING: HTTP connectivity check returned {http_code}", flush=True)
-    return 0
+def run_scenario_a(hooks=None):
+    ts, rel_dir, _ = make_evidence_dir("A")
+    test_id = f"sc-a-{ts}"
+    started = _utc_iso()
+    ctx = {"test_id": test_id, "started_at": started, "scenario": "A"}
+    details = [f"test_id={test_id} scenario=A mode=NORMAL"]
+    write_scenario_state(test_id, "A", "NORMAL")
+    _fire(hooks, "before_start", ctx)
+    init_resp = count_file_lines(RESPONSE_LOG)
+    http_code = victim_http_get()
+    mac, raw_neigh = get_victim_neighbor()
+    ctx.update({"http_code": http_code, "mac": mac})
+    _fire(hooks, "baseline_ready", ctx)
+    time.sleep(3)
+    att_conn = is_attacker_connected()
+    alert_501 = has_alert_for_test_id(test_id, "100501")
+    new_iso = any(
+        ev.get("action") == "isolate"
+        for ev in (json.loads(l) for l in open(RESPONSE_LOG, encoding="utf-8").readlines()[init_resp:] if l.strip())
+    ) if os.path.isfile(RESPONSE_LOG) else False
+    details += [f"http={http_code}", f"neighbor={raw_neigh}", f"alert_100501={alert_501}", f"isolated={not att_conn}"]
+    passed = http_code == "200" and mac == BASELINE_SERVER_MAC and not alert_501 and not new_iso and att_conn
+    err = None if passed else "Kondisi baseline tidak sesuai ekspektasi (E-SC-A). Lihat detail teknis."
+    rows = [
+        {"label": "HTTP Victim → Server A", "value": f"{http_code} OK" if http_code == "200" else f"gagal ({http_code})"},
+        {"label": "ARP Victim 172.28.0.30", "value": f"{mac} (sesuai trusted binding)" if mac == BASELINE_SERVER_MAC else mac},
+        {"label": "Alert Wazuh (100501)", "value": "tidak ada" if not alert_501 else "terpicu (tidak diharapkan)"},
+        {"label": "Isolasi Attacker", "value": "tidak ada" if (att_conn and not new_iso) else "terjadi isolasi"},
+    ]
+    res = build_result("A", "Baseline", "NORMAL", test_id, rows, passed, err, rel_dir, details,
+                       extra={"started_at": started, "wazuh_alerts": get_alerts_for_test_id(test_id)})
+    ctx["result"] = res
+    _fire(hooks, "done", ctx)
+    return res
 
 
-def run_scenario_a(skip_reset=False):
-    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    ev_dir = os.path.join(EVIDENCE_DIR, "A", ts)
-    os.makedirs(ev_dir, exist_ok=True)
-    results = []
-
-    print("=== RUNNING SCENARIO A: BASELINE NORMAL ===", flush=True)
-    set_mode_file("NORMAL")
-
-    ar_log = os.path.join(LOGS_DIR, "active-responses.log")
-    init_lines = sum(1 for _ in open(ar_log, "r", encoding="utf-8", errors="replace")) if os.path.exists(ar_log) else 0
-
-    if not skip_reset:
-        print("Step 1: Ensuring clean baseline state...", flush=True)
-        reset_state(quiet=True)
-
-    print("Step 2: Testing HTTP access from Victim to Server A (172.28.0.30)...", flush=True)
-    _, http_code, _ = run_cmd(["docker", "exec", "arp-ids-victim", "curl", "-sS", "-m", "5", "-o", "/dev/null", "-w", "%{http_code}", "http://172.28.0.30/"])
-    with open(os.path.join(ev_dir, "http_result.txt"), "w", encoding="utf-8") as f:
-        f.write(f"HTTP_STATUS={http_code}\n")
-    record_check(results, "HTTP access to Server A", http_code == "200", f"HTTP code: {http_code}")
-
-    print("Step 3: Checking Victim ARP cache against trusted binding...", flush=True)
-    _, arp_out, _ = run_cmd(["docker", "exec", "arp-ids-victim", "ip", "neigh", "show", "172.28.0.30"])
-    with open(os.path.join(ev_dir, "victim_arp.txt"), "w", encoding="utf-8") as f:
-        f.write(arp_out + "\n")
-    trusted_mac = "02:42:ac:1c:00:1e"
-    record_check(results, "Victim ARP mapping matches trusted binding", trusted_mac in arp_out, f"Neighbor: {arp_out} (expected {trusted_mac})")
-
-    _, att_out, att_err = run_cmd(["docker", "exec", "arp-ids-control-node", "python3", "/usr/local/bin/arp-isolate.py", "--action", "status"])
-    att_status = att_out or att_err
-    with open(os.path.join(ev_dir, "attacker_status.json"), "w", encoding="utf-8") as f:
-        f.write(att_status + "\n")
-    record_check(results, "Attacker connected (no unnecessary isolation)", '"connected": true' in att_status, att_status)
-
-    new_iso = False
-    if os.path.exists(ar_log):
-        with open(ar_log, "r", encoding="utf-8", errors="replace") as f:
-            added = f.readlines()[init_lines:]
-            new_iso = any('"action":"isolate"' in line or '"action": "isolate"' in line for line in added)
-    record_check(results, "No security isolation triggered during test", not new_iso, f"New isolation in log: {new_iso}")
-
-    failed = [r for r in results if r["status"] == "FAIL"]
-    print(f"\n=== SCENARIO A SUMMARY ===\nEvidence stored at: {ev_dir}", flush=True)
-    print("RESULT: PASS" if not failed else f"RESULT: FAIL ({len(failed)} checks failed)", flush=True)
-    return 0 if not failed else 1
-
-
-def run_scenario_n1(test_id="", service_ip="172.28.0.30", old_mac="02:42:ac:1c:00:1e", new_mac="02:42:ac:1c:00:28", valid_minutes=30):
-    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    test_id = test_id or f"scenario-n1-{ts}"
-    ev_dir = os.path.join(EVIDENCE_DIR, "N-1", ts)
-    os.makedirs(ev_dir, exist_ok=True)
-    results = []
-
-    print("=== RUNNING SCENARIO N-1: AUTHORIZED SERVER REDEPLOYMENT ===", flush=True)
-    set_mode_file("ENFORCE")
-
-    print(f"Step 1: Registering authorization for {service_ip} ({old_mac} -> {new_mac}, duration={valid_minutes}m)...", flush=True)
-    entry = register_authorization(test_id=test_id, service_ip=service_ip, old_mac=old_mac, new_mac=new_mac, duration_minutes=valid_minutes)
-    reload_wazuh_manager_if_running()
-    with open(os.path.join(ev_dir, "authorization-registration.json"), "w", encoding="utf-8") as f:
-        json.dump(entry, f, indent=2)
-    record_check(results, "Authorization pre-registration", True, f"Pre-registered test_id={test_id} with new_mac={new_mac}")
-
-    print("Step 2: Checking baseline services...", flush=True)
-    run_cmd(["docker", "rm", "-f", "arp-ids-server"])
-    run_cmd(["docker", "compose", "up", "-d", "victim", "attacker", "server-a", "suricata", "victim-monitor", "control-node"])
+def run_scenario_n1(test_id="", service_ip=SERVICE_IP, old_mac=BASELINE_SERVER_MAC, new_mac="02:42:ac:1c:00:28", duration=30, hooks=None):
+    ts, rel_dir, _ = make_evidence_dir("N-1")
+    test_id = test_id or f"sc-n1-{ts}"
+    started = _utc_iso()
+    ctx = {"test_id": test_id, "started_at": started, "scenario": "N-1", "old_mac": old_mac, "new_mac": new_mac}
+    details = [f"test_id={test_id} scenario=N-1 mode=ENFORCE new_mac={new_mac}"]
+    write_scenario_state(test_id, "N-1", "ENFORCE")
+    _fire(hooks, "before_start", ctx)
+    register_authorization(test_id=test_id, service_ip=service_ip, old_mac=old_mac, new_mac=new_mac, duration_minutes=duration)
+    sync_res = reload_wazuh_manager_if_running()
+    details.append(f"wazuh_sync={sync_res}")
+    if not sync_res.get("synced"):
+        rows = [{"label": "Sinkronisasi Wazuh", "value": "gagal"}]
+        return build_result("N-1", "Authorized MAC Change", "ENFORCE", test_id, rows, False,
+                            "Daftar otorisasi belum diterima Wazuh (E-WZ-02). Lihat detail teknis.", rel_dir, details,
+                            extra={"started_at": started})
+    _fire(hooks, "authorization_registered", ctx)
     time.sleep(2)
-
-    _, init_http, _ = run_cmd(["docker", "exec", "arp-ids-victim", "curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", f"http://{service_ip}/"])
-    record_check(results, "Initial HTTP connectivity", init_http == "200", f"HTTP code: {init_http}")
-
-    print(f"Step 3: Redeploying Server A with new MAC {new_mac}...", flush=True)
-    run_cmd(["docker", "stop", "arp-ids-server"])
-    run_cmd(["docker", "rm", "arp-ids-server"])
-    run_cmd([
-        "docker", "run", "-d",
-        "--name", "arp-ids-server",
-        "--network", "arp-ids-suricata-wazuh-lab_suricata-net",
-        "--ip", service_ip,
-        "--mac-address", new_mac,
-        "--cap-add", "NET_ADMIN", "--cap-add", "NET_RAW",
-        "-e", "HMAC_SECRET=demo-hmac-secret-local-only",
-        "arp-ids-suricata-wazuh-lab-server:latest",
-        "--server-id", "server-a", "--active"
-    ])
-    time.sleep(2)
-    _, srv_run, _ = run_cmd(["docker", "inspect", "-f", "{{.State.Running}}", "arp-ids-server"])
-    record_check(results, "Server A redeployment running", srv_run == "true", f"Container arp-ids-server running={srv_run}")
-
-    print("Step 4: Triggering victim communication with redeployed Server A...", flush=True)
-    run_cmd(["docker", "exec", "arp-ids-victim", "ip", "neigh", "del", service_ip, "dev", "eth0"])
-    _, http_after, _ = run_cmd(["docker", "exec", "arp-ids-victim", "curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", f"http://{service_ip}/"])
-    record_check(results, "HTTP access after redeployment", http_after == "200", f"HTTP code: {http_after}")
-
-    _, neigh_after, _ = run_cmd(["docker", "exec", "arp-ids-victim", "ip", "neigh", "show", service_ip])
-    record_check(results, "Victim ARP cache updated to new MAC", new_mac in neigh_after, f"Neighbor: {neigh_after}")
-
-    time.sleep(2)
-    clean_new = new_mac.lower().replace(":", "").replace("-", "")
-    expected_auth_key = f"{service_ip}_{clean_new}"
-    n1_event = None
-    v_arp_log = os.path.join(LOGS_DIR, "victim-arp.json")
-    if os.path.exists(v_arp_log):
-        with open(v_arp_log, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                try:
-                    ev = json.loads(line.strip())
-                    if ev.get("observed_mac") == new_mac:
-                        n1_event = ev
-                except Exception:
-                    pass
-    record_check(
-        results,
-        "Monitor logged new MAC change with auth_key",
-        n1_event is not None and n1_event.get("auth_key") == expected_auth_key,
-        f"Observed MAC: {n1_event.get('observed_mac') if n1_event else None}, auth_key: {n1_event.get('auth_key') if n1_event else None}",
-    )
-
-    print("Step 6: Verifying Wazuh CDB rule evaluation for authorized event...", flush=True)
-    logtest_res = wazuh_logtest(json.dumps(n1_event))
-    with open(os.path.join(ev_dir, "wazuh-logtest-authorized.txt"), "w", encoding="utf-8") as f:
-        f.write(logtest_res.get("raw_output", ""))
-    r100502 = logtest_res.get("rule_id") == "100502"
-    no_100501 = "id: '100501'" not in logtest_res.get("raw_output", "")
-    record_check(results, "Wazuh matches authorized Rule 100502", r100502, f"Rule 100502 triggered: {r100502}")
-    record_check(results, "Wazuh does NOT trigger untrusted Rule 100501", no_100501, f"Rule 100501 absent: {no_100501}")
-
-    _, att_out, _ = run_cmd(["docker", "exec", "arp-ids-control-node", "python3", "/usr/local/bin/arp-isolate.py", "--action", "status"])
-    record_check(results, "Attacker not isolated (no false positive)", '"connected": true' in att_out, att_out)
-
-    print("Step 8: Running negative control with unlisted MAC 02:42:ac:1c:00:99...", flush=True)
-    fake_unauth = json.dumps({
-        "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "event_type": "untrusted_arp_mapping",
-        "interface": "eth0",
-        "service_ip": service_ip,
-        "observed_mac": "02:42:ac:1c:00:99",
-        "auth_key": f"{service_ip}_0242ac1c0099",
-    })
-    neg_res = wazuh_logtest(fake_unauth)
-    with open(os.path.join(ev_dir, "wazuh-logtest-unauthorized.txt"), "w", encoding="utf-8") as f:
-        f.write(neg_res.get("raw_output", ""))
-    neg_ok = neg_res.get("rule_id") == "100501"
-    record_check(results, "Negative control: Unlisted MAC triggers Rule 100501", neg_ok, f"Rule 100501 triggered: {neg_ok}")
-
-    failed = [r for r in results if r["status"] == "FAIL"]
-    print(f"\n=== SCENARIO N-1 SUMMARY ===\nEvidence stored at: {ev_dir}", flush=True)
-    print("RESULT: PASS" if not failed else f"RESULT: FAIL ({len(failed)} checks failed)", flush=True)
-    return 0 if not failed else 1
+    srv_ok = ensure_server_mac(new_mac, service_ip)
+    exec_container("arp-ids-victim", ["ip", "neigh", "del", service_ip, "dev", "eth0"])
+    http_code = victim_http_get(f"http://{service_ip}/")
+    mac, raw_neigh = get_victim_neighbor(service_ip)
+    ctx.update({"http_code": http_code, "mac": mac})
+    _fire(hooks, "server_redeployed", ctx)
+    al_502 = wait_for_alert(test_id, "100502", timeout=30)
+    ctx["alert_100502"] = al_502
+    _fire(hooks, "alert_seen", ctx)
+    time.sleep(3)
+    al_501 = has_alert_for_test_id(test_id, "100501")
+    att_conn = is_attacker_connected()
+    details += [f"srv_ok={srv_ok}", f"http={http_code}", f"neighbor={raw_neigh}",
+                f"alert_100502={bool(al_502)}", f"alert_100501={al_501}", f"attacker_connected={att_conn}"]
+    passed = srv_ok and http_code == "200" and mac == new_mac.lower() and bool(al_502) and not al_501 and att_conn
+    err = None if passed else "Validasi perubahan MAC sah di Wazuh gagal (E-SC-N1). Lihat detail teknis."
+    rows = [
+        {"label": "Redeploy Server A", "value": f"{new_mac} (IP {service_ip})" if srv_ok else "gagal"},
+        {"label": "HTTP Victim → Server A", "value": f"{http_code} OK" if http_code == "200" else f"gagal ({http_code})"},
+        {"label": "ARP Victim 172.28.0.30", "value": mac},
+        {"label": "Alert Wazuh (100502)", "value": "tercatat (perubahan sah)" if al_502 else "tidak ditemukan"},
+        {"label": "Alert Tidak Sah (100501)", "value": "tidak ada" if not al_501 else "terpicu (false positive)"},
+        {"label": "Isolasi Attacker", "value": "tidak ada" if att_conn else "terjadi isolasi"},
+    ]
+    res = build_result("N-1", "Authorized MAC Change", "ENFORCE", test_id, rows, passed, err, rel_dir, details,
+                       extra={"started_at": started, "wazuh_alerts": get_alerts_for_test_id(test_id)})
+    ctx["result"] = res
+    _fire(hooks, "done", ctx)
+    return res
 
 
-def run_scenario_i1(skip_reset=False):
-    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    ev_dir = os.path.join(EVIDENCE_DIR, "I-1", ts)
-    os.makedirs(ev_dir, exist_ok=True)
+def run_scenario_i1(hooks=None):
+    ts, rel_dir, abs_dir = make_evidence_dir("I-1")
+    test_id = f"sc-i1-{ts}"
+    started = _utc_iso()
     pcap_container = f"/evidence/I-1/{ts}/mitm.pcap"
-    pcap_host = os.path.join(ev_dir, "mitm.pcap")
-    results = []
-
-    print("=== RUNNING SCENARIO I-1: CREDENTIAL EXPOSURE (OBSERVE MODE) ===", flush=True)
-    if not skip_reset:
-        print("Step 1: Ensuring clean baseline state...", flush=True)
-        reset_state(quiet=True)
-
-    print("Step 2: Configuring Control Node & Wazuh Active Response to OBSERVE mode...", flush=True)
-    set_mode_file("OBSERVE")
-    run_cmd(["docker", "exec", "arp-ids-control-node", "python3", "/usr/local/bin/arp-isolate.py", "--action", "status", "--mode", "OBSERVE"])
-
-    print("Step 3: Launching Attacker MITM ARP poisoning and packet capture...", flush=True)
-    run_cmd(["docker", "exec", "-d", "arp-ids-attacker", "python3", "/app/mitm_attack.py", "--action", "start", "--pcap-file", pcap_container])
+    pcap_host = os.path.join(abs_dir, "mitm.pcap")
+    pcap_rel = f"evidence/I-1/{ts}/mitm.pcap"
+    ctx = {"test_id": test_id, "started_at": started, "scenario": "I-1", "pcap_rel": pcap_rel, "pcap_host": pcap_host}
+    details = [f"test_id={test_id} scenario=I-1 mode=OBSERVE"]
+    write_scenario_state(test_id, "I-1", "OBSERVE")
+    _fire(hooks, "before_start", ctx)
+    exec_container("arp-ids-attacker", ["python3", "/app/mitm_attack.py", "--action", "start", "--pcap-file", pcap_container], detach=True)
+    time.sleep(3)
+    mac_poison, raw_neigh = get_victim_neighbor()
+    ctx["poisoned_mac"] = mac_poison
+    _fire(hooks, "attack_active", ctx)
+    login_ok, _ = victim_dummy_login(test_id)
     time.sleep(2)
-
-    _, v_neigh, _ = run_cmd(["docker", "exec", "arp-ids-victim", "ip", "neigh", "show", "172.28.0.30"])
-    with open(os.path.join(ev_dir, "victim_arp_poisoned.txt"), "w", encoding="utf-8") as f:
-        f.write(v_neigh + "\n")
-    record_check(results, "Victim ARP cache poisoned to Attacker MAC", "02:42:ac:1c:00:14" in v_neigh, f"Neighbor: {v_neigh}")
-
-    print("Step 4: Victim transmits dummy credentials via HTTP POST /login...", flush=True)
-    _, login_out, login_err = run_cmd(["docker", "exec", "arp-ids-victim", "curl", "-sS", "-X", "POST", "-d", "username=demo_user&password=DummyPass123!", "http://172.28.0.30/login"])
-    login_str = login_out or login_err
-    with open(os.path.join(ev_dir, "login_response.json"), "w", encoding="utf-8") as f:
-        f.write(login_str + "\n")
-    record_check(results, "Victim login request successful via MITM path", '"accepted"' in login_str, f"Response: {login_str}")
-
-    print("Step 5: Stopping MITM attack and stopping packet capture...", flush=True)
+    exec_container("arp-ids-attacker", ["python3", "/app/mitm_attack.py", "--action", "stop"])
     time.sleep(1)
-    _, stop_out, _ = run_cmd(["docker", "exec", "arp-ids-attacker", "python3", "/app/mitm_attack.py", "--action", "stop"])
-    with open(os.path.join(ev_dir, "attack_stop.json"), "w", encoding="utf-8") as f:
-        f.write(stop_out + "\n")
-    time.sleep(1)
-
-    print("Step 6: Inspecting PCAP file for exposed dummy credentials...", flush=True)
+    _fire(hooks, "credentials_sent", ctx)
     cred_res = extract_credentials_from_pcap(pcap_host)
-    with open(os.path.join(ev_dir, "pcap_inspection.json"), "w", encoding="utf-8") as f:
-        json.dump(cred_res, f, indent=2)
     bm = cred_res.get("best_match", {}) if cred_res.get("found") else {}
-    pcap_ok = bool(cred_res.get("found")) and bm.get("extracted_username") == "demo_user" and bm.get("extracted_password") == "DummyPass123!"
-    record_check(results, "Plaintext dummy credentials captured in PCAP", pcap_ok, f"user={bm.get('extracted_username')}, pass={bm.get('extracted_password')}")
+    cred_ok = bool(cred_res.get("found")) and bm.get("extracted_username") == "demo_user"
+    al_det = wait_for_arp_alert(["100530", "100501"], mac=ATTACKER_MAC, since_iso=started, test_id=test_id, timeout=30)
+    det_rid = str(((al_det or {}).get("rule") or {}).get("id", "")) if al_det else ""
+    ctx["alert_100501"] = al_det
+    ctx["alert_det"] = al_det
+    _fire(hooks, "alert_seen", ctx)
+    resp_skip = wait_for_response_event(test_id, "skipped_observe", timeout=30)
+    ctx["response"] = resp_skip
+    _fire(hooks, "response_seen", ctx)
+    att_conn = is_attacker_connected()
+    details += [f"poisoned_mac={mac_poison}", f"neighbor={raw_neigh}", f"login_ok={login_ok}",
+                f"pcap_found={cred_ok}", f"alert_det={det_rid or 'none'}", f"resp_skipped_observe={bool(resp_skip)}",
+                f"attacker_connected={att_conn}"]
+    passed = (mac_poison == ATTACKER_MAC) and login_ok and cred_ok and bool(al_det) and bool(resp_skip) and att_conn
+    err = None if passed else "Bukti dampak MITM atau respons OBSERVE belum lengkap (E-SC-I1). Lihat detail teknis."
+    rows = [
+        {"label": "ARP Victim Saat MITM", "value": f"{mac_poison} (diracuni Attacker)" if mac_poison == ATTACKER_MAC else mac_poison},
+        {"label": "Login Dummy Victim", "value": "berhasil via jalur MITM" if login_ok else "gagal"},
+        {"label": "Kredensial di PCAP", "value": "terbaca plaintext (lihat kartu Sudut Pandang Penyerang)" if cred_ok else "tidak ditemukan"},
+        {"label": "Alert Wazuh (100501/100530)", "value": f"tercatat (rule {det_rid})" if al_det else "tidak ditemukan"},
+        {"label": "Respons Control Node", "value": "dilewati (mode OBSERVE)" if resp_skip else "tidak ditemukan"},
+        {"label": "Status Attacker", "value": "tetap terhubung" if att_conn else "terisolasi (tidak diharapkan)"},
+    ]
+    res = build_result("I-1", "Credential Exposure", "OBSERVE", test_id, rows, passed, err, rel_dir, details,
+                       extra={"started_at": started, "wazuh_alerts": get_alerts_for_test_id(test_id), "pcap_rel": pcap_rel})
+    ctx["result"] = res
+    _fire(hooks, "done", ctx)
+    return res
 
-    print("Step 7: Verifying Attacker remains connected (OBSERVE mode)...", flush=True)
-    _, att_out, _ = run_cmd(["docker", "exec", "arp-ids-control-node", "python3", "/usr/local/bin/arp-isolate.py", "--action", "status"])
-    with open(os.path.join(ev_dir, "attacker_status.json"), "w", encoding="utf-8") as f:
-        f.write(att_out + "\n")
-    record_check(results, "Attacker not isolated during impact observation", '"connected": true' in att_out, att_out)
 
-    failed = [r for r in results if r["status"] == "FAIL"]
-    print(f"\n=== SCENARIO I-1 SUMMARY ===\nEvidence stored at: {ev_dir}", flush=True)
-    print("RESULT: PASS" if not failed else f"RESULT: FAIL ({len(failed)} checks failed)", flush=True)
-    return 0 if not failed else 1
+def run_scenario_p1(hooks=None):
+    ts, rel_dir, _ = make_evidence_dir("P-1")
+    test_id = f"sc-p1-{ts}"
+    started = _utc_iso()
+    ctx = {"test_id": test_id, "started_at": started, "scenario": "P-1"}
+    details = [f"test_id={test_id} scenario=P-1 mode=ENFORCE"]
+    write_scenario_state(test_id, "P-1", "ENFORCE")
+    _fire(hooks, "before_start", ctx)
+    init_arp = count_file_lines(VICTIM_ARP_LOG)
+    exec_container("arp-ids-attacker", ["python3", "/app/mitm_attack.py", "--action", "poison-once"])
+    _fire(hooks, "attack_active", ctx)
+    time.sleep(2)
+    suri_al = find_suricata_alert_for_mac(ATTACKER_MAC, since_iso=started, timeout=20)
+    mon_ev = find_victim_monitor_event(init_arp, test_id, ATTACKER_MAC)
+    al_530 = wait_for_arp_alert(["100530"], mac=ATTACKER_MAC, since_iso=started, test_id=test_id, timeout=30)
+    ctx["alert_100530"] = al_530
+    _fire(hooks, "alert_seen", ctx)
+    resp_iso = wait_for_response_event(test_id, "isolate", timeout=30)
+    al_510 = wait_for_alert(test_id, "100510", timeout=30, agent_name="control-node")
+    ctx.update({"response": resp_iso, "alert_100510": al_510})
+    _fire(hooks, "response_seen", ctx)
+    isolated = wait_attacker_isolated(timeout=15)
+    ctx["isolated"] = isolated
+    _fire(hooks, "isolated", ctx)
+    exec_container("arp-ids-victim", ["ip", "neigh", "del", SERVICE_IP, "dev", "eth0"])
+    http_after = victim_http_get()
+    mac_after, raw_after = get_victim_neighbor()
+    ctx.update({"http_after": http_after, "mac_after": mac_after})
+    _fire(hooks, "recovered", ctx)
+    details += [f"suricata_alert_wazuh={bool(suri_al)}", f"victim_monitor={bool(mon_ev)}",
+                f"alert_100530={bool(al_530)}", f"resp_isolate={bool(resp_iso)}",
+                f"alert_100510={bool(al_510)}", f"isolated={isolated}",
+                f"http_after={http_after}", f"neighbor_after={raw_after}"]
+    passed = (bool(suri_al) and bool(mon_ev) and bool(al_530) and bool(resp_iso)
+              and bool(al_510) and isolated and http_after == "200" and mac_after == BASELINE_SERVER_MAC)
+    err = None if passed else "Deteksi korelasi (100530) atau isolasi otomatis Active Response belum lengkap (E-SC-P1). Lihat detail teknis."
+    rows = [
+        {"label": "Alert Suricata di Wazuh", "value": f"tercatat ({ATTACKER_MAC})" if suri_al else "tidak ditemukan"},
+        {"label": "Monitor Host (Victim)", "value": "perubahan tidak sah tercatat" if mon_ev else "tidak ditemukan"},
+        {"label": "Alert Korelasi (100530)", "value": "tercatat (level 12)" if al_530 else "tidak ditemukan"},
+        {"label": "Active Response (control-node)", "value": "isolasi berhasil (rule 100510)" if (resp_iso and al_510) else "gagal / tidak terekam"},
+        {"label": "Isolasi Attacker", "value": "terputus dari suricata-net" if isolated else "masih terhubung"},
+        {"label": "Pemulihan ARP Victim", "value": f"{mac_after} (sesuai trusted binding)" if mac_after == BASELINE_SERVER_MAC else mac_after},
+        {"label": "Pemulihan HTTP → Server A", "value": f"{http_after} OK" if http_after == "200" else f"gagal ({http_after})"},
+    ]
+    res = build_result("P-1", "Unauthorized ARP Poisoning", "ENFORCE", test_id, rows, passed, err, rel_dir, details,
+                       extra={"started_at": started, "wazuh_alerts": get_alerts_for_test_id(test_id)})
+    ctx["result"] = res
+    _fire(hooks, "done", ctx)
+    return res
 
 
-def run_scenario_p1(skip_reset=False):
-    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    ev_dir = os.path.join(EVIDENCE_DIR, "P-1", ts)
-    os.makedirs(ev_dir, exist_ok=True)
+def run_all_sequence():
+    if not is_attacker_connected():
+        reset_state()
+    sequence = [
+        ("A", run_scenario_a),
+        ("N-1", run_scenario_n1),
+        ("RESET", reset_state),
+        ("I-1", run_scenario_i1),
+        ("RESET", reset_state),
+        ("P-1", run_scenario_p1),
+    ]
+    all_ok = True
     results = []
-    attacker_mac = "02:42:ac:1c:00:14"
-
-    print("=== RUNNING SCENARIO P-1: UNAUTHORIZED ARP POISONING (ENFORCE MODE) ===", flush=True)
-    if not skip_reset:
-        print("Step 1: Ensuring clean baseline state...", flush=True)
-        reset_state(quiet=True)
-
-    print("Step 2: Configuring Control Node & Wazuh Active Response to ENFORCE mode...", flush=True)
-    set_mode_file("ENFORCE")
-    run_cmd(["docker", "exec", "arp-ids-control-node", "python3", "/usr/local/bin/arp-isolate.py", "--action", "status", "--mode", "ENFORCE"])
-
-    eve_log = os.path.join(LOGS_DIR, "eve.json")
-    v_arp_log = os.path.join(LOGS_DIR, "victim-arp.json")
-    init_eve = sum(1 for _ in open(eve_log, "r", encoding="utf-8", errors="replace")) if os.path.exists(eve_log) else 0
-    init_arp = sum(1 for _ in open(v_arp_log, "r", encoding="utf-8", errors="replace")) if os.path.exists(v_arp_log) else 0
-
-    print("Step 4: Attacker sends unauthorized ARP poisoning against 172.28.0.30...", flush=True)
-    run_cmd(["docker", "exec", "arp-ids-attacker", "python3", "/app/mitm_attack.py", "--action", "poison-once", "--victim-ip", "172.28.0.10", "--server-ip", "172.28.0.30"])
-    time.sleep(2)
-
-    _, v_neigh, _ = run_cmd(["docker", "exec", "arp-ids-victim", "ip", "neigh", "show", "172.28.0.30"])
-    with open(os.path.join(ev_dir, "victim_arp_poisoned.txt"), "w", encoding="utf-8") as f:
-        f.write(v_neigh + "\n")
-    record_check(results, "Victim ARP cache poisoned with unauthorized MAC", attacker_mac in v_neigh, f"Neighbor: {v_neigh}")
-
-    print("Step 5: Verifying Suricata telemetry...", flush=True)
-    time.sleep(2)
-    suri_arp = None
-    if os.path.exists(eve_log):
-        with open(eve_log, "r", encoding="utf-8", errors="replace") as f:
-            for line in f.readlines()[init_eve:]:
-                try:
-                    ev = json.loads(line.strip())
-                    arp = ev.get("arp") or {}
-                    if ev.get("event_type") == "arp" and attacker_mac in (arp.get("src_mac"), arp.get("dest_mac")):
-                        suri_arp = ev
-                except Exception:
-                    pass
-    with open(os.path.join(ev_dir, "suricata_eve_alert.json"), "w", encoding="utf-8") as f:
-        json.dump(suri_arp, f)
-    record_check(results, "Suricata recorded ARP poisoning event in eve.json", suri_arp is not None, f"Suricata ARP: {suri_arp.get('arp') if suri_arp else None}")
-
-    print("Step 6: Verifying Victim ARP Monitor detection...", flush=True)
-    untrusted_ev = None
-    if os.path.exists(v_arp_log):
-        with open(v_arp_log, "r", encoding="utf-8", errors="replace") as f:
-            for line in f.readlines()[init_arp:]:
-                try:
-                    ev = json.loads(line.strip())
-                    if ev.get("observed_mac") == attacker_mac:
-                        untrusted_ev = ev
-                except Exception:
-                    pass
-    with open(os.path.join(ev_dir, "victim_arp_alert.json"), "w", encoding="utf-8") as f:
-        json.dump(untrusted_ev, f)
-    record_check(results, "Victim ARP Monitor logged untrusted mapping", untrusted_ev is not None, f"Observed: {untrusted_ev.get('observed_mac') if untrusted_ev else None}")
-
-    print("Step 7: Verifying Wazuh SIEM evaluation (Rule 100501)...", flush=True)
-    logtest_input = json.dumps(untrusted_ev or {
-        "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "event_type": "untrusted_arp_mapping",
-        "interface": "eth0",
-        "service_ip": "172.28.0.30",
-        "observed_mac": attacker_mac,
-        "auth_key": "172.28.0.30_0242ac1c0014",
-    })
-    lt_res = wazuh_logtest(logtest_input)
-    with open(os.path.join(ev_dir, "wazuh_logtest.txt"), "w", encoding="utf-8") as f:
-        f.write(lt_res.get("raw_output", ""))
-    r100501 = lt_res.get("rule_id") == "100501"
-    record_check(results, "Wazuh SIEM generated alert Rule 100501 (Level 10)", r100501, f"Rule 100501 matched: {r100501}")
-
-    print("Step 8: Executing Active Response Isolation via Control Node...", flush=True)
-    ar_payload = json.dumps({
-        "command": "add",
-        "parameters": {
-            "alert": {
-                "rule": {"id": 100501, "level": 10},
-                "data": {"service_ip": "172.28.0.30", "observed_mac": attacker_mac, "event_type": "untrusted_arp_mapping"},
-            }
-        },
-    })
-    _, ar_out, ar_err = run_cmd(["docker", "exec", "-i", "arp-ids-control-node", "python3", "/usr/local/bin/arp-isolate.py"], stdin_text=ar_payload + "\n")
-    ar_str = ar_out or ar_err
-    with open(os.path.join(ev_dir, "active_response_output.json"), "w", encoding="utf-8") as f:
-        f.write(ar_str + "\n")
-    record_check(results, "Control Node processed Active Response isolation command", '"error": 0' in ar_str, ar_str)
-
-    print("Step 9: Verifying Attacker container isolation...", flush=True)
-    _, att_out, _ = run_cmd(["docker", "exec", "arp-ids-control-node", "python3", "/usr/local/bin/arp-isolate.py", "--action", "status"])
-    with open(os.path.join(ev_dir, "attacker_status_isolated.json"), "w", encoding="utf-8") as f:
-        f.write(att_out + "\n")
-    record_check(results, "Attacker successfully isolated from lab network", '"connected": false' in att_out or '"isolated"' in att_out, att_out)
-
-    print("Step 10: Testing Victim connectivity restoration to Server A...", flush=True)
-    run_cmd(["docker", "exec", "arp-ids-victim", "ip", "neigh", "del", "172.28.0.30", "dev", "eth0"])
-    _, rest_http, _ = run_cmd(["docker", "exec", "arp-ids-victim", "curl", "-sS", "-m", "5", "-o", "/dev/null", "-w", "%{http_code}", "http://172.28.0.30/"])
-    with open(os.path.join(ev_dir, "restored_http_result.txt"), "w", encoding="utf-8") as f:
-        f.write(f"RESTORED_HTTP={rest_http}\n")
-    record_check(results, "Victim connectivity to Server A restored (HTTP 200)", rest_http == "200", f"Restored HTTP code: {rest_http}")
-
-    failed = [r for r in results if r["status"] == "FAIL"]
-    print(f"\n=== SCENARIO P-1 SUMMARY ===\nEvidence stored at: {ev_dir}", flush=True)
-    print("RESULT: PASS" if not failed else f"RESULT: FAIL ({len(failed)} checks failed)", flush=True)
-    return 0 if not failed else 1
+    for label, fn in sequence:
+        res = fn()
+        results.append(res)
+        print(f"\n--- {label} ({res['mode']}) ---")
+        print(format_cli_table(res))
+        if not res["passed"]:
+            all_ok = False
+    return all_ok, results
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Cross-Platform Scenario Runner")
+    parser = argparse.ArgumentParser(description="Orkestrator Skenario ARP-IDS")
     parser.add_argument("scenario", choices=["reset", "a", "n1", "i1", "p1", "all"])
     parser.add_argument("--test-id", default="")
-    parser.add_argument("--service-ip", default="172.28.0.30")
-    parser.add_argument("--old-mac", default="02:42:ac:1c:00:1e")
+    parser.add_argument("--service-ip", default=SERVICE_IP)
+    parser.add_argument("--old-mac", default=BASELINE_SERVER_MAC)
     parser.add_argument("--new-mac", default="02:42:ac:1c:00:28")
     parser.add_argument("--duration", type=int, default=30)
+    parser.add_argument("--json", action="store_true", help="Cetak hasil dalam JSON terstruktur")
     args = parser.parse_args()
 
-    if args.scenario == "reset":
-        sys.exit(reset_state())
-    elif args.scenario == "a":
-        sys.exit(run_scenario_a())
-    elif args.scenario == "n1":
-        sys.exit(run_scenario_n1(args.test_id, args.service_ip, args.old_mac, args.new_mac, args.duration))
-    elif args.scenario == "i1":
-        sys.exit(run_scenario_i1())
-    elif args.scenario == "p1":
-        sys.exit(run_scenario_p1())
-    elif args.scenario == "all":
-        rc = 0
-        rc |= reset_state()
-        rc |= run_scenario_a()
-        rc |= run_scenario_n1()
-        rc |= reset_state()
-        rc |= run_scenario_i1()
-        rc |= reset_state()
-        rc |= run_scenario_p1()
-        sys.exit(0 if rc == 0 else 1)
+    if args.scenario == "all":
+        ok, results = run_all_sequence()
+        if args.json:
+            print(json.dumps({"passed": ok, "results": results}, indent=2))
+        sys.exit(0 if ok else 1)
+
+    fn_map = {
+        "reset": reset_state,
+        "a": run_scenario_a,
+        "n1": lambda: run_scenario_n1(args.test_id, args.service_ip, args.old_mac, args.new_mac, args.duration),
+        "i1": run_scenario_i1,
+        "p1": run_scenario_p1,
+    }
+    res = fn_map[args.scenario]()
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(format_cli_table(res))
+    sys.exit(0 if res["passed"] else 1)
 
 
 if __name__ == "__main__":

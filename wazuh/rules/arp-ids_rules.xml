@@ -67,10 +67,13 @@
     </mitre>
   </rule>
 
-  <!-- 100520: Korelasi burst ARP reply mencurigakan Suricata (100504) dalam 30 detik (tidak menimpa 100501) -->
-  <rule id="100520" level="12" frequency="2" timeframe="30">
-    <if_matched_sid>100504</if_matched_sid>
-    <description>Serangan ARP Spoofing berulang terdeteksi oleh Suricata pada 172.28.0.30</description>
+  <!-- 100530: Korelasi bukti ganda ARP (Suricata 100504 + Victim Monitor 100501) pada MAC yang sama dalam 10 detik lintas agen -->
+  <rule id="100530" level="12" frequency="2" timeframe="10">
+    <if_matched_group>arp_evidence</if_matched_group>
+    <same_field>arp.src_mac</same_field>
+    <different_field>event_type</different_field>
+    <global_frequency />
+    <description>Korelasi ARP Spoofing terkonfirmasi (bukti jaringan + endpoint) untuk MAC $(arp.src_mac)</description>
     <mitre>
       <id>T1557.002</id>
     </mitre>
