@@ -1,17 +1,30 @@
 #!/bin/sh
 
 set -eu
+umask 022
 
 interface="${ARP_MONITOR_INTERFACE:-eth0}"
 service_ip="${ARP_MONITOR_SERVICE_IP:-172.28.0.30}"
 trusted_mac="${ARP_MONITOR_TRUSTED_MAC:-02:42:ac:1c:00:1e}"
-test_id="${ARP_MONITOR_TEST_ID:-stage2-monitor}"
-output="${ARP_MONITOR_OUTPUT:-/var/log/victim-arp.json}"
+test_id="${ARP_MONITOR_TEST_ID:-baseline}"
+output="${ARP_MONITOR_OUTPUT:-/var/log/arp-ids-victim/victim-arp.json}"
 interval="${ARP_MONITOR_INTERVAL:-0.5}"
 registry="${ARP_MONITOR_REGISTRY:-/var/lib/arp-ids/asset-registry.json}"
+scenario_file="${ARP_MONITOR_SCENARIO_FILE:-/var/lib/arp-ids/scenario.json}"
 
 previous_mac=""
 previous_state=""
+
+read_scenario_test_id() {
+    if [ -f "$scenario_file" ]; then
+        val="$(sed -n 's/.*"test_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$scenario_file" 2>/dev/null | head -n 1)"
+        if [ -n "$val" ]; then
+            printf '%s' "$val"
+            return
+        fi
+    fi
+    printf '%s' "$test_id"
+}
 
 json_event() {
     old_mac="$1"
@@ -20,12 +33,21 @@ json_event() {
     neighbor_state="$4"
     change_type="$5"
     suspicious="$6"
+    current_test_id="$(read_scenario_test_id)"
     timestamp="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-    observed_clean="$(printf '%s' "$observed" | tr '[:upper:]' '[:lower:]' | tr -d ':')"
+    observed_lower="$(printf '%s' "$observed" | tr '[:upper:]' '[:lower:]')"
+    observed_clean="$(printf '%s' "$observed_lower" | tr -d ':')"
     auth_key="${service_ip}_${observed_clean}"
-    printf '{"timestamp":"%s","test_id":"%s","event_type":"%s","interface":"%s","service_ip":"%s","previous_mac":"%s","observed_mac":"%s","neighbor_state":"%s","source":"victim-arp-monitor","change_type":"%s","trusted_mac":"%s","suspicious":%s,"auth_key":"%s"}\n' \
-        "$timestamp" "$test_id" "$event_type" "$interface" "$service_ip" "$old_mac" \
-        "$observed" "$neighbor_state" "$change_type" "$trusted_mac" "$suspicious" "$auth_key" >> "$output"
+    if [ "$observed_lower" = "unknown" ]; then
+        printf '{"timestamp":"%s","test_id":"%s","event_type":"%s","interface":"%s","service_ip":"%s","previous_mac":"%s","observed_mac":"%s","neighbor_state":"%s","source":"victim-arp-monitor","change_type":"%s","trusted_mac":"%s","suspicious":%s,"auth_key":"%s"}\n' \
+            "$timestamp" "$current_test_id" "$event_type" "$interface" "$service_ip" "$old_mac" \
+            "$observed" "$neighbor_state" "$change_type" "$trusted_mac" "$suspicious" "$auth_key" >> "$output"
+    else
+        printf '{"timestamp":"%s","test_id":"%s","event_type":"%s","interface":"%s","service_ip":"%s","previous_mac":"%s","observed_mac":"%s","neighbor_state":"%s","source":"victim-arp-monitor","change_type":"%s","trusted_mac":"%s","suspicious":%s,"auth_key":"%s","arp":{"src_mac":"%s","src_ip":"%s"}}\n' \
+            "$timestamp" "$current_test_id" "$event_type" "$interface" "$service_ip" "$old_mac" \
+            "$observed" "$neighbor_state" "$change_type" "$trusted_mac" "$suspicious" "$auth_key" \
+            "$observed_lower" "$service_ip" >> "$output"
+    fi
 }
 
 while :; do
@@ -54,7 +76,6 @@ while :; do
         previous_mac="$observed_mac"
         previous_state="$state"
     elif [ "$observed_mac" != "$previous_mac" ]; then
-        # Report the factual neighbor change; authorization verdict is decided by Wazuh Manager via CDB list
         change_type="change"
         event_type="neighbor_change"
         suspicious=false

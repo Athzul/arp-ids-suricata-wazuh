@@ -29,3 +29,29 @@
 
 ### Status Fase 0
 - **LULUS** — semua skenario lulus dari keadaan bersih dan tersimpan di `evidence/baseline-sebelum/`.
+
+---
+
+## Fase 1 — Standarisasi Bukti ARP
+
+### Berkas Diubah
+- `monitor/victim-arp-monitor.sh`: menambahkan objek bersarang `"arp":{"src_mac":"<observed_mac>","src_ip":"<service_ip>"}` tanpa menghapus field lama; tidak mengeluarkan objek `arp` saat `observed_mac = "unknown"`.
+- `wazuh/rules/arp-ids_rules.xml`: menambahkan grup `arp_evidence` pada rule `100504` dan `100501` (tanpa mengubah ID rule 100500–100512).
+
+### Perintah Verifikasi & Keluaran Ringkas
+1. `grep '"event_type":"arp"' logs/suricata/eve.json | tail -n 5`
+   - Keluaran: mengonfirmasi field Suricata adalah `"arp":{"src_mac":"...","src_ip":"..."}`.
+2. `docker restart arp-ids-victim-monitor && docker exec single-node-wazuh.manager-1 /var/ossec/bin/wazuh-control restart`
+   - Keluaran: `arp-ids-victim-monitor` dan `Wazuh v4.14.9` restart bersih (`Completed.`).
+3. Uji `wazuh-logtest` melalui `scripts/run_wazuh_logtest.py`:
+   - Event Suricata ARP reply MAC attacker: `rule_id=100504 level=7 alert=True`, `arp.src_mac: '02:42:ac:1c:00:14'`, `groups: ['arp_ids', 'arp_ids', 'arp_spoof_signal', 'arp_evidence']`.
+   - Event Victim untrusted mapping MAC attacker: `rule_id=100501 level=10 alert=True`, `arp.src_mac: '02:42:ac:1c:00:14'`, `groups: ['arp_ids', 'arp_ids', 'arp_evidence']`.
+   - Event Victim authorized mapping: `rule_id=100502 level=3 alert=True`, `arp.src_mac: '02:42:ac:1c:00:1e'`.
+4. `docker exec arp-ids-victim ip neigh del 172.28.0.30 dev eth0 && sleep 1 && tail -n 2 logs/victim/victim-arp.json`
+   - Keluaran: baris dengan `observed_mac":"unknown"` tidak memiliki objek `"arp"`, sedangkan baris dengan MAC valid memiliki `"arp":{"src_mac":"...","src_ip":"172.28.0.30"}`.
+
+### Hal yang Belum Terbukti
+- Tidak ada; seluruh kriteria Fase 1 telah dibuktikan lewat log nyata dan `wazuh-logtest`.
+
+### Status Fase 1
+- **LULUS**

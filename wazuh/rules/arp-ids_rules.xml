@@ -1,0 +1,103 @@
+<group name="arp_ids,">
+  <!-- Identifikasi khusus log Suricata EVE JSON (memiliki in_iface) -->
+  <rule id="86600" level="0" overwrite="yes">
+    <decoded_as>json</decoded_as>
+    <field name="timestamp">\.+</field>
+    <field name="event_type">\.+</field>
+    <field name="in_iface">\.+</field>
+    <description>Suricata messages.</description>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- 100500: Telemetri Suricata ARP -->
+  <rule id="100500" level="3">
+    <if_sid>86600</if_sid>
+    <field name="event_type">^arp$</field>
+    <description>Telemetri ARP Suricata diterima</description>
+  </rule>
+
+  <!-- 100504: Suricata mendeteksi ARP reply untuk 172.28.0.30 dari MAC selain baseline -->
+  <rule id="100504" level="7">
+    <if_sid>100500</if_sid>
+    <field name="arp.opcode">^reply$</field>
+    <field name="arp.src_ip">^172\.28\.0\.30$</field>
+    <field name="arp.src_mac" negate="yes">^02:42:ac:1c:00:1e$</field>
+    <description>Suricata mendeteksi ARP reply mencurigakan untuk 172.28.0.30 dari MAC $(arp.src_mac)</description>
+    <group>arp_ids,arp_spoof_signal,arp_evidence,</group>
+  </rule>
+
+  <!-- 100503: Observasi baseline dari Victim ARP Monitor -->
+  <rule id="100503" level="3">
+    <decoded_as>json</decoded_as>
+    <field name="source">^victim-arp-monitor$</field>
+    <field name="event_type">^neighbor_observation$</field>
+    <description>Observasi baseline ARP Victim untuk $(service_ip): $(observed_mac)</description>
+  </rule>
+
+  <!-- 100505: Pemetaan ARP Victim pulih ke trusted binding -->
+  <rule id="100505" level="3">
+    <decoded_as>json</decoded_as>
+    <field name="source">^victim-arp-monitor$</field>
+    <field name="event_type">^neighbor_change$</field>
+    <field name="change_type">^recovery_or_trusted_change$</field>
+    <description>Pemetaan ARP Victim untuk $(service_ip) pulih ke MAC tepercaya $(observed_mac)</description>
+  </rule>
+
+  <!-- 100502: Perubahan MAC sah (auth_key terdaftar di CDB list authorized-mac) -->
+  <rule id="100502" level="3">
+    <decoded_as>json</decoded_as>
+    <field name="source">^victim-arp-monitor$</field>
+    <field name="event_type">^untrusted_arp_mapping$</field>
+    <field name="observed_mac" negate="yes">^unknown$</field>
+    <list field="auth_key" lookup="match_key">etc/lists/authorized-mac</list>
+    <description>Perubahan MAC sah terverifikasi untuk $(service_ip): $(observed_mac)</description>
+  </rule>
+
+  <!-- 100501: Pemetaan ARP tidak sah (auth_key tidak ada di CDB list) — pemicu Active Response -->
+  <rule id="100501" level="10">
+    <decoded_as>json</decoded_as>
+    <field name="source">^victim-arp-monitor$</field>
+    <field name="event_type">^untrusted_arp_mapping$</field>
+    <field name="observed_mac" negate="yes">^unknown$</field>
+    <list field="auth_key" lookup="not_match_key">etc/lists/authorized-mac</list>
+    <description>Pemetaan ARP tidak sah terdeteksi pada Victim untuk $(service_ip): $(observed_mac)</description>
+    <group>arp_ids,arp_evidence,</group>
+    <mitre>
+      <id>T1557.002</id>
+    </mitre>
+  </rule>
+
+  <!-- 100520: Korelasi burst ARP reply mencurigakan Suricata (100504) dalam 30 detik (tidak menimpa 100501) -->
+  <rule id="100520" level="12" frequency="2" timeframe="30">
+    <if_matched_sid>100504</if_matched_sid>
+    <description>Serangan ARP Spoofing berulang terdeteksi oleh Suricata pada 172.28.0.30</description>
+    <mitre>
+      <id>T1557.002</id>
+    </mitre>
+  </rule>
+
+  <!-- 100510: Active Response isolasi berhasil dijalankan oleh control-node -->
+  <rule id="100510" level="8">
+    <decoded_as>json</decoded_as>
+    <field name="source">^arp-isolate$</field>
+    <action>isolate</action>
+    <field name="success">^true$</field>
+    <description>Active Response berhasil mengisolasi $(target) dari jaringan suricata-net</description>
+  </rule>
+
+  <!-- 100511: Active Response dilewati (mode OBSERVE/NORMAL atau perubahan sah) -->
+  <rule id="100511" level="5">
+    <decoded_as>json</decoded_as>
+    <field name="source">^arp-isolate$</field>
+    <action>skipped_observe|skipped_normal|cancelled_authorized</action>
+    <description>Active Response dilewati ($(action)) untuk $(service_ip) MAC $(observed_mac)</description>
+  </rule>
+
+  <!-- 100512: Active Response memulihkan koneksi attacker (reset lab) -->
+  <rule id="100512" level="3">
+    <decoded_as>json</decoded_as>
+    <field name="source">^arp-isolate$</field>
+    <action>restore</action>
+    <description>Active Response menyambungkan kembali $(target) ke jaringan lab</description>
+  </rule>
+</group>
