@@ -284,6 +284,97 @@ def run_scenario_p1(hooks=None):
     return res
 
 
+def run_scenario_i2(hooks=None):
+    ts, rel_dir, _ = make_evidence_dir("I-2")
+    test_id = f"sc-i2-{ts}"
+    ctx = {"test_id": test_id, "scenario": "I-2"}
+    details = [f"test_id={test_id} scenario=I-2 mode=ENFORCE type=network_only"]
+    write_scenario_state(test_id, "I-2", "ENFORCE")
+    _fire(hooks, "before_start", ctx)
+    # Pastikan jendela korelasi 10 detik dari pengujian sebelumnya sudah kedaluwarsa
+    time.sleep(7)
+    started = _utc_iso()
+    ctx["started_at"] = started
+    exec_container("arp-ids-victim", ["ip", "neigh", "del", SERVICE_IP, "dev", "eth0"])
+    time.sleep(1)
+    # Kirim 1 ARP reply tak diminta dari Attacker (tanpa entri neighbor di Victim, arp_accept=0)
+    exec_container(
+        "arp-ids-attacker",
+        [
+            "python3", "-c",
+            f'from scapy.all import ARP, Ether, sendp; '
+            f'sendp(Ether(dst="02:42:ac:1c:00:0a")/ARP(op=2, psrc="{SERVICE_IP}", hwsrc="{ATTACKER_MAC}", '
+            f'pdst="172.28.0.10", hwdst="02:42:ac:1c:00:0a"), iface="eth0", verbose=False)',
+        ],
+    )
+    time.sleep(2)
+    mac_after, raw_neigh = get_victim_neighbor()
+    al_504 = find_suricata_alert_for_mac(ATTACKER_MAC, since_iso=started, timeout=20, skew_sec=0)
+    time.sleep(3)
+    al_530 = wait_for_arp_alert(["100530"], mac=ATTACKER_MAC, since_iso=started, test_id=test_id, timeout=3, skew_sec=0)
+    att_conn = is_attacker_connected()
+    details += [
+        f"victim_mac_after={mac_after}", f"neighbor={raw_neigh}",
+        f"alert_100504={bool(al_504)}", f"alert_100530={bool(al_530)}",
+        f"attacker_connected={att_conn}",
+    ]
+    passed = (mac_after == "unknown") and bool(al_504) and (not al_530) and att_conn
+    err = None if passed else "Kontrol negatif I-2 (hanya bukti jaringan) gagal (E-SC-I2). Lihat detail teknis."
+    rows = [
+        {"label": "ARP Victim Setelah Reply", "value": "tetap kosong (arp_accept=0)" if mac_after == "unknown" else mac_after},
+        {"label": "Alert Suricata (100504)", "value": f"tercatat ({ATTACKER_MAC})" if al_504 else "tidak ditemukan"},
+        {"label": "Alert Korelasi (100530)", "value": "tidak ada (sesuai)" if not al_530 else "terpicu (false positive)"},
+        {"label": "Isolasi Attacker", "value": "tidak ada" if att_conn else "terjadi isolasi (tidak diharapkan)"},
+    ]
+    res = build_result("I-2", "Kontrol Satu Bukti (Jaringan)", "ENFORCE", test_id, rows, passed, err, rel_dir, details,
+                       extra={"started_at": started, "wazuh_alerts": get_alerts_for_test_id(test_id), "false_positive": bool(al_530) or (not att_conn)})
+    ctx["result"] = res
+    _fire(hooks, "done", ctx)
+    return res
+
+
+def run_scenario_i3(hooks=None):
+    ts, rel_dir, _ = make_evidence_dir("I-3")
+    test_id = f"sc-i3-{ts}"
+    ctx = {"test_id": test_id, "scenario": "I-3"}
+    details = [f"test_id={test_id} scenario=I-3 mode=ENFORCE type=endpoint_only"]
+    write_scenario_state(test_id, "I-3", "ENFORCE")
+    _fire(hooks, "before_start", ctx)
+    # Pastikan jendela korelasi 10 detik dari pengujian sebelumnya sudah kedaluwarsa
+    time.sleep(7)
+    started = _utc_iso()
+    ctx["started_at"] = started
+    # Ubah tabel neighbor secara lokal di Victim tanpa mengirim paket ARP ke jaringan
+    exec_container(
+        "arp-ids-victim",
+        ["ip", "neigh", "replace", SERVICE_IP, "lladdr", ATTACKER_MAC, "nud", "reachable", "dev", "eth0"],
+    )
+    time.sleep(2)
+    mac_after, raw_neigh = get_victim_neighbor()
+    al_501 = wait_for_alert(test_id, "100501", timeout=25)
+    time.sleep(3)
+    al_530 = wait_for_arp_alert(["100530"], mac=ATTACKER_MAC, since_iso=started, test_id=test_id, timeout=3, skew_sec=0)
+    att_conn = is_attacker_connected()
+    details += [
+        f"victim_mac_after={mac_after}", f"neighbor={raw_neigh}",
+        f"alert_100501={bool(al_501)}", f"alert_100530={bool(al_530)}",
+        f"attacker_connected={att_conn}",
+    ]
+    passed = (mac_after == ATTACKER_MAC) and bool(al_501) and (not al_530) and att_conn
+    err = None if passed else "Kontrol negatif I-3 (hanya bukti endpoint) gagal (E-SC-I3). Lihat detail teknis."
+    rows = [
+        {"label": "ARP Victim (Injeksi Lokal)", "value": mac_after},
+        {"label": "Alert Endpoint (100501)", "value": "tercatat (level 10)" if al_501 else "tidak ditemukan"},
+        {"label": "Alert Korelasi (100530)", "value": "tidak ada (sesuai)" if not al_530 else "terpicu (false positive)"},
+        {"label": "Isolasi Attacker", "value": "tidak ada" if att_conn else "terjadi isolasi (tidak diharapkan)"},
+    ]
+    res = build_result("I-3", "Kontrol Satu Bukti (Endpoint)", "ENFORCE", test_id, rows, passed, err, rel_dir, details,
+                       extra={"started_at": started, "wazuh_alerts": get_alerts_for_test_id(test_id), "false_positive": bool(al_530) or (not att_conn)})
+    ctx["result"] = res
+    _fire(hooks, "done", ctx)
+    return res
+
+
 def run_all_sequence():
     if not is_attacker_connected():
         reset_state()
@@ -309,7 +400,7 @@ def run_all_sequence():
 
 def main():
     parser = argparse.ArgumentParser(description="Orkestrator Skenario ARP-IDS")
-    parser.add_argument("scenario", choices=["reset", "a", "n1", "i1", "p1", "all"])
+    parser.add_argument("scenario", choices=["reset", "a", "n1", "i1", "i2", "i3", "p1", "all"])
     parser.add_argument("--test-id", default="")
     parser.add_argument("--service-ip", default=SERVICE_IP)
     parser.add_argument("--old-mac", default=BASELINE_SERVER_MAC)
@@ -329,6 +420,8 @@ def main():
         "a": run_scenario_a,
         "n1": lambda: run_scenario_n1(args.test_id, args.service_ip, args.old_mac, args.new_mac, args.duration),
         "i1": run_scenario_i1,
+        "i2": run_scenario_i2,
+        "i3": run_scenario_i3,
         "p1": run_scenario_p1,
     }
     res = fn_map[args.scenario]()

@@ -182,3 +182,23 @@ Sebelum menulis parser, payload asli stdin ditangkap dari `wazuh-execd` (timeout
 
 ### Status Bagian A
 - **LULUS**
+
+---
+
+## Bagian B — Kontrol Negatif Satu Bukti I-2 & I-3 (`LULUS`)
+
+### Verifikasi Perilaku Jaringan Linux
+- `docker exec arp-ids-victim cat /proc/sys/net/ipv4/conf/eth0/arp_accept` → `0`.
+- Setelah `ip neigh del 172.28.0.30 dev eth0` dan 1 ARP reply tak diminta dari Attacker: `NEIGH_AFTER=[]` (Linux tidak membuat entri neighbor baru, sehingga I-2 berjalan nyata di jaringan tanpa simulasi).
+
+### Berkas Diubah
+- `scripts/scenario_runner.py`: menambahkan `run_scenario_i2` (hanya bukti jaringan → `100504`, tanpa `100530` & tanpa isolasi) dan `run_scenario_i3` (hanya bukti endpoint via `ip neigh replace` lokal → `100501`, tanpa `100530` & tanpa isolasi).
+- `lab.sh`: menambahkan dukungan `./lab.sh run i2` dan `./lab.sh run i3`.
+
+### Perintah Verifikasi & Keluaran Ringkas
+- `./lab.sh reset && ./lab.sh run i2 && ./lab.sh reset && ./lab.sh run i3`:
+  - `I-2`: `LULUS` (`ARP Victim Setelah Reply: tetap kosong`, `100504: tercatat`, `100530: tidak ada`, `Isolasi Attacker: tidak ada`).
+  - `I-3`: `LULUS` (`100501: tercatat`, `100530: tidak ada`, `Isolasi Attacker: tidak ada`).
+
+### Status Bagian B
+- **LULUS**
