@@ -1,0 +1,45 @@
+{
+  "generated_at": "2026-12-02T11:27:10.202941Z",
+  "total_matrix_runs": 4,
+  "total_matrix_passed": 4,
+  "total_random_runs": 4,
+  "total_random_passed": 4,
+  "by_scenario": {
+    "A": {
+      "total": 1,
+      "passed": 1,
+      "failed": 0,
+      "avg_duration_sec": 3.555,
+      "pass_rate": 100.0
+    },
+    "N-1": {
+      "total": 1,
+      "passed": 1,
+      "failed": 0,
+      "avg_duration_sec": 22.274,
+      "pass_rate": 100.0
+    },
+    "I-1": {
+      "total": 1,
+      "passed": 1,
+      "failed": 0,
+      "avg_duration_sec": 8.6,
+      "pass_rate": 100.0
+    },
+    "P-1": {
+      "total": 1,
+      "passed": 1,
+      "failed": 0,
+      "avg_duration_sec": 3.827,
+      "pass_rate": 100.0
+    }
+  },
+  "by_pattern": {
+    "pola-1": {
+      "sequence": "P-1 -> A -> I-1 -> N-1",
+      "total": 4,
+      "passed": 4,
+      "failed": 0
+    }
+  }
+}
