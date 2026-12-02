@@ -15,8 +15,12 @@ services:
     build: ./attacker
     image: arp-ids-suricata-wazuh-lab-attacker:latest
     container_name: arp-ids-attacker
+    labels:
+      arp-ids.isolatable: "true"
     entrypoint: ["sleep", "infinity"]
     cap_add: [NET_ADMIN, NET_RAW]
+    sysctls:
+      net.ipv4.ip_forward: "1"
     mac_address: "02:42:ac:1c:00:14"
     volumes:
       - ./attacker:/app
@@ -45,11 +49,11 @@ services:
     network_mode: "service:victim"
     environment:
       HMAC_SECRET: "demo-hmac-secret-local-only"
-      CLIENT_LOG: "/var/log/victim-app.json"
+      CLIENT_LOG: "/var/log/arp-ids-victim/victim-app.json"
       DUMMY_USERNAME: "${DUMMY_USERNAME:-demo_user}"
       DUMMY_PASSWORD: "${DUMMY_PASSWORD:-DummyPass123!}"
     volumes:
-      - ./logs:/var/log
+      - ./logs/victim:/var/log/arp-ids-victim
       - ./config:/var/lib/arp-ids:ro
     depends_on: [victim]
 
@@ -62,7 +66,7 @@ services:
     cap_add: [NET_ADMIN, NET_RAW]
     volumes:
       - ./suricata/suricata.yaml:/etc/suricata/suricata.yaml:ro
-      - ./logs:/var/log/suricata
+      - ./logs/suricata:/var/log/suricata
     entrypoint: [suricata]
     command: [-c, /etc/suricata/suricata.yaml, --af-packet, -i, eth0]
 
@@ -74,37 +78,65 @@ services:
     network_mode: "service:victim"
     cap_add: [NET_ADMIN]
     environment:
-      ARP_MONITOR_TEST_ID: "${ARP_MONITOR_TEST_ID:-stage2-monitor}"
-      ARP_MONITOR_OUTPUT: "/var/log/victim-arp.json"
+      ARP_MONITOR_TEST_ID: "${ARP_MONITOR_TEST_ID:-baseline}"
+      ARP_MONITOR_OUTPUT: "/var/log/arp-ids-victim/victim-arp.json"
     volumes:
       - ./monitor/victim-arp-monitor.sh:/usr/local/bin/victim-arp-monitor.sh:ro
-      - ./logs:/var/log
+      - ./logs/victim:/var/log/arp-ids-victim
       - ./config:/var/lib/arp-ids:ro
     entrypoint: [/bin/sh, /usr/local/bin/victim-arp-monitor.sh]
 
+  suricata-sensor:
+    image: wazuh/wazuh-agent:4.14.9
+    container_name: arp-ids-agent-suricata
+    hostname: suricata-sensor
+    restart: unless-stopped
+    environment:
+      WAZUH_MANAGER_SERVER: wazuh.manager
+    volumes:
+      - ./wazuh/agents/suricata-sensor.conf:/wazuh-config-mount/etc/ossec.conf:ro
+      - ./logs/suricata:/var/log/arp-ids/suricata:ro
+      - agent-suricata-etc:/var/ossec/etc
+      - agent-suricata-queue:/var/ossec/queue
+    networks:
+      - arpids-siem
+
+  victim-arp-monitor:
+    image: wazuh/wazuh-agent:4.14.9
+    container_name: arp-ids-agent-victim
+    hostname: victim-arp-monitor
+    restart: unless-stopped
+    environment:
+      WAZUH_MANAGER_SERVER: wazuh.manager
+    volumes:
+      - ./wazuh/agents/victim-arp-monitor.conf:/wazuh-config-mount/etc/ossec.conf:ro
+      - ./logs/victim:/var/log/arp-ids/victim:ro
+      - agent-victim-etc:/var/ossec/etc
+      - agent-victim-queue:/var/ossec/queue
+    networks:
+      - arpids-siem
+
   control-node:
-    build: ./control-node
+    build:
+      context: .
+      dockerfile: control-node/Dockerfile
     image: arp-ids-suricata-wazuh-lab-control-node:latest
     container_name: arp-ids-control-node
+    hostname: control-node
     restart: unless-stopped
+    environment:
+      WAZUH_MANAGER_SERVER: wazuh.manager
+      ARP_IDS_MODE: "${ARP_IDS_MODE:-ENFORCE}"
+      AR_LOG_FILE: "/var/log/arp-ids-response/arp-ids-response.json"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - ./scripts/arp-isolate.py:/var/ossec/active-response/bin/arp-isolate.py:ro
-      - ./scripts/arp-isolate.py:/usr/local/bin/arp-isolate.py:ro
+      - ./wazuh/agents/control-node.conf:/wazuh-config-mount/etc/ossec.conf:ro
       - ./config:/var/lib/arp-ids:ro
-      - ./logs:/var/log
-    environment:
-      ARP_IDS_MODE: "${ARP_IDS_MODE:-ENFORCE}"
-
-  evebox:
-    image: jasonish/evebox:latest
-    container_name: arp-ids-evebox
-    restart: unless-stopped
-    command: ["/bin/evebox", "server", "--no-auth", "--no-tls", "--sqlite", "--input", "/var/log/suricata/eve.json", "--host", "0.0.0.0", "--port", "5636"]
-    ports:
-      - "127.0.0.1:5636:5636"
-    volumes:
-      - ./logs/eve.json:/var/log/suricata/eve.json:ro
+      - ./logs/response:/var/log/arp-ids-response
+      - agent-control-etc:/var/ossec/etc
+      - agent-control-queue:/var/ossec/queue
+    networks:
+      - arpids-siem
 
 networks:
   suricata-net:
@@ -113,3 +145,13 @@ networks:
     ipam:
       config:
         - subnet: 172.28.0.0/24
+  arpids-siem:
+    external: true
+
+volumes:
+  agent-suricata-etc:
+  agent-suricata-queue:
+  agent-victim-etc:
+  agent-victim-queue:
+  agent-control-etc:
+  agent-control-queue:

@@ -128,3 +128,39 @@
 
 ### Status Fase 2
 - **LULUS**
+
+---
+
+## Fase 3 — Active Response Dinamis & Stateful (`LULUS`)
+
+### Catatan Stdin Asli Wazuh 4.14.9 (`wazuh-execd` pada `control-node`)
+Sebelum menulis parser, payload asli stdin ditangkap dari `wazuh-execd` (timeout uji 15 detik):
+1. `command="add"` (`11:50:43.756Z`):
+   `{"version":1,"origin":{"name":"node01","module":"wazuh-execd"},"command":"add","parameters":{"extra_args":[],"alert":{"rule":{"id":"100530","level":12,...},"data":{"event_type":"arp","arp":{"src_mac":"02:42:ac:1c:00:14","src_ip":"172.28.0.30",...}}},"program":"active-response/bin/arp-isolate.py"}}`
+2. Skrip mengirim `check_keys` ke stdout (`{"version":1,"origin":{"name":"arp-isolate","module":"active-response"},"command":"check_keys","parameters":{"keys":["02:42:ac:1c:00:14"]}}`), dan `wazuh-execd` membalas pada stdin (`11:50:43.757Z`):
+   `{"version":1,"origin":{"name":"node01","module":"wazuh-execd"},"command":"continue","parameters":{...}}`
+3. Setelah timeout 15 detik (`11:50:59.810Z`), `wazuh-execd` memanggil skrip dengan:
+   `{"version":1,"origin":{"name":"node01","module":"wazuh-execd"},"command":"delete","parameters":{"extra_args":[],"alert":{...,"data":{"arp":{"src_mac":"02:42:ac:1c:00:14",...}}},"program":"active-response/bin/arp-isolate.py"}}`
+
+### Berkas Diubah / Dibuat
+- `compose.yaml`: menambahkan label `arp-ids.isolatable: "true"` pada service `attacker`.
+- `wazuh-docker/single-node/config/wazuh_cluster/wazuh_manager.conf`: mengubah `<timeout_allowed>yes</timeout_allowed>` pada `<command>arp-isolate</command>` dan menambahkan `<timeout>300</timeout>` pada `<active-response>`.
+- `scripts/wazuh_bootstrap.py`: menyinkronkan `<timeout_allowed>yes</timeout_allowed>` dan `<timeout>` (default 300 detik, dapat diubah lewat env `ARP_IDS_AR_TIMEOUT`).
+- `scripts/arp-isolate.py`: menghapus konstanta tetap `ATTACKER_CONTAINER`/`ATTACKER_IP`/`ATTACKER_MAC`; ekstraksi MAC dari `alert.data.arp.src_mac` (fallback `observed_mac`); pencarian container dinamis via inspeksi jaringan `suricata-net` (Docker SDK); `aborted_no_target` bila tidak ada container cocok; allowlist berbasis label `arp-ids.isolatable=true` dan penolakan aset terlindungi (`rejected_protected`); handshake `check_keys` (`continue`/`abort`); penyimpanan state di `arp-isolate-state.json` (folder log yang bisa ditulis) dan reconnect otomatis dengan IP/MAC asli pada `command="delete"`.
+- `scripts/test_arp_isolate.py`: 5 unit test dengan Docker SDK palsu (`FakeDockerClient`).
+
+### Perintah Verifikasi & Keluaran Ringkas
+1. `.venv/bin/python -m unittest -v scripts/test_arp_isolate.py`
+   - Keluaran: `Ran 5 tests in 0.323s — OK` (`unknown_mac_aborts`, `protected_asset_rejected`, `unlabeled_container_rejected`, `check_keys_abort_skips_disconnect`, `attacker_disconnect_and_delete_reconnects_original_ip_mac`).
+2. `docker compose up -d --build control-node` + `ARP_IDS_AR_TIMEOUT=15` + `./lab.sh reset && ./lab.sh run p1` + tunggu 20 detik tanpa harness:
+   - `P-1`: `LULUS` (`Alert Korelasi (100530)`, `rule 100510`, `Isolasi Attacker: terputus dari suricata-net`, pemulihan ARP & HTTP 200 OK).
+   - Sesaat setelah P-1: `networks=` (terputus).
+   - Setelah timeout 15 detik tanpa harness: `networks=arp-ids-suricata-wazuh-lab_suricata-net:172.28.0.20/02:42:ac:1c:00:14` (tersambung kembali otomatis dengan IP dan MAC asli; log `arp-ids-response.json` mencatat `isolate` pukul `11:54:29.989Z` dan `restore` pukul `11:54:45.260Z`).
+3. `.venv/bin/python scripts/wazuh_bootstrap.py`
+   - Mengembalikan `<timeout>` ke default `300` detik.
+
+### Hal yang Belum Terbukti
+- Tidak ada untuk kriteria Fase 3; penghapusan `check_authorized_mac()` dan `authorized-changes.json` dari `arp-isolate.py` dijadwalkan di Fase 4.
+
+### Status Fase 3
+- **LULUS**

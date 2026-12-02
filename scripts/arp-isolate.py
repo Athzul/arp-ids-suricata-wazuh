@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """
 ARP Active Response & Isolation Handler (Wazuh Agent pada Control Node).
-Menerima JSON Active Response Wazuh via stdin atau argumen CLI, memvalidasi
-allowlist/protected asset, dan mengisolasi/memulihkan container attacker via Docker Engine API.
+Stateful & dinamis:
+- Mengambil MAC dari alert.data.arp.src_mac (fallback observed_mac).
+- Mencari container bermac tersebut lewat inspeksi jaringan suricata-net (Docker SDK).
+- Menolak aset terlindungi dan container tanpa label arp-ids.isolatable=true.
+- Mendukung protokol stateful Wazuh 4.x: handshake check_keys (continue/abort),
+  command add (disconnect + simpan state) dan delete (connect kembali dengan IP/MAC asli).
 """
 
 import argparse
-import http.client
 import json
 import os
-import socket
 import sys
 from datetime import datetime, timezone
 
@@ -20,7 +22,6 @@ except ImportError:
     docker = None
     DockerAPIError = Exception
 
-DOCKER_SOCKET = os.environ.get("DOCKER_SOCKET", "/var/run/docker.sock")
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_LOG_FILE = (
     "/var/log/arp-ids-response/arp-ids-response.json"
@@ -28,6 +29,10 @@ DEFAULT_LOG_FILE = (
     else os.path.join(PROJECT_ROOT, "logs", "response", "arp-ids-response.json")
 )
 LOG_FILE = os.environ.get("AR_LOG_FILE", DEFAULT_LOG_FILE)
+STATE_FILE = os.environ.get(
+    "AR_STATE_FILE",
+    os.path.join(os.path.dirname(os.path.abspath(LOG_FILE)), "arp-isolate-state.json"),
+)
 CONFIG_DIRS = [
     os.environ.get("CONFIG_DIR", ""),
     "/var/lib/arp-ids",
@@ -35,10 +40,9 @@ CONFIG_DIRS = [
     "./config",
 ]
 
-# Allowlist ketat: hanya container attacker yang boleh diisolasi
-ALLOWED_TARGET_CONTAINERS = {"arp-ids-attacker", "attacker"}
-ALLOWED_TARGET_IPS = {"172.28.0.20"}
-ALLOWED_TARGET_MACS = {"02:42:ac:1c:00:14"}
+# Label allowlist dinamis pada container yang diizinkan diisolasi
+ISOLATABLE_LABEL_KEY = "arp-ids.isolatable"
+ISOLATABLE_LABEL_VALUE = "true"
 
 # Aset terlindungi: dilarang disentuh oleh Active Response
 PROTECTED_CONTAINERS = {
@@ -50,30 +54,27 @@ PROTECTED_CONTAINERS = {
     "arp-ids-victim-client", "victim-client",
     "arp-ids-agent-suricata", "arp-ids-agent-victim",
     "wazuh.manager", "wazuh.indexer", "wazuh.dashboard",
+    "single-node-wazuh.manager-1", "single-node-wazuh.indexer-1", "single-node-wazuh.dashboard-1",
 }
 PROTECTED_IPS = {"172.28.0.10", "172.28.0.30"}
 PROTECTED_MACS = {"02:42:ac:1c:00:0a", "02:42:ac:1c:00:1e"}
 
 DEFAULT_NETWORK_KEYWORD = "suricata-net"
-ATTACKER_IP = "172.28.0.20"
-ATTACKER_MAC = "02:42:ac:1c:00:14"
-ATTACKER_CONTAINER = "arp-ids-attacker"
 VALID_MODES = ("NORMAL", "OBSERVE", "ENFORCE")
-
-
-class UnixHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, socket_path, timeout=10):
-        super().__init__("localhost", timeout=timeout)
-        self.socket_path = socket_path
-
-    def connect(self):
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(self.timeout)
-        self.sock.connect(self.socket_path)
+ALLOWED_RULE_IDS = {"100530", "100501"}
 
 
 def utc_now_str():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def normalize_mac(mac):
+    return str(mac or "").strip().lower()
+
+
+def strip_cidr(ip_str):
+    s = str(ip_str or "").strip()
+    return s.split("/", 1)[0] if "/" in s else s
 
 
 def read_scenario_test_id():
@@ -92,7 +93,7 @@ def read_scenario_test_id():
     return "baseline"
 
 
-def log_decision(action, target, rule_id, observed_mac, service_ip, success, test_id=None, backend=None):
+def log_decision(action, target, rule_id, observed_mac, service_ip, success, test_id=None, reason=None):
     os.umask(0o022)
     os.makedirs(os.path.dirname(os.path.abspath(LOG_FILE)), exist_ok=True)
     entry = {
@@ -100,13 +101,15 @@ def log_decision(action, target, rule_id, observed_mac, service_ip, success, tes
         "source": "arp-isolate",
         "test_id": test_id or read_scenario_test_id(),
         "action": action,
-        "target": target,
+        "target": target or "unknown",
         "rule_id": str(rule_id or ""),
-        "observed_mac": observed_mac or "",
+        "observed_mac": normalize_mac(observed_mac),
         "service_ip": service_ip or "172.28.0.30",
         "success": bool(success),
-        "backend": backend or ("docker-sdk" if docker is not None else "unix-socket"),
+        "backend": "docker-sdk",
     }
+    if reason:
+        entry["reason"] = str(reason)
     with open(LOG_FILE, "a", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps(entry, separators=(",", ":")) + "\n")
     try:
@@ -116,77 +119,92 @@ def log_decision(action, target, rule_id, observed_mac, service_ip, success, tes
     return entry
 
 
-def _get_docker_client():
-    if docker is None:
-        return None
-    return docker.from_env()
-
-
-def docker_request(method, path, body=None):
-    if not os.path.exists(DOCKER_SOCKET):
-        raise FileNotFoundError(f"Docker socket tidak ditemukan: {DOCKER_SOCKET}")
-    conn = UnixHTTPConnection(DOCKER_SOCKET)
-    data = json.dumps(body).encode() if body is not None else None
-    headers = {"Content-Type": "application/json"} if data else {}
-    conn.request(method, path, body=data, headers=headers)
-    resp = conn.getresponse()
-    raw = resp.read()
-    status = resp.status
-    conn.close()
+def load_state():
+    if not os.path.isfile(STATE_FILE):
+        return {}
     try:
-        content = json.loads(raw.decode()) if raw else {}
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
     except Exception:
-        content = {"raw": raw.decode(errors="replace")}
-    return status, content
+        return {}
 
 
-def find_lab_network():
-    client = _get_docker_client()
+def save_state(state):
+    os.umask(0o022)
+    os.makedirs(os.path.dirname(os.path.abspath(STATE_FILE)), exist_ok=True)
+    tmp_path = STATE_FILE + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(state, f, indent=2)
+    os.replace(tmp_path, STATE_FILE)
+    try:
+        os.chmod(STATE_FILE, 0o644)
+    except OSError:
+        pass
+
+
+def get_docker_client(client=None):
     if client is not None:
-        try:
-            for net in client.networks.list():
-                if DEFAULT_NETWORK_KEYWORD in (net.name or ""):
-                    return net.id, net.name
-        finally:
-            client.close()
-        raise RuntimeError(f"Jaringan '{DEFAULT_NETWORK_KEYWORD}' tidak ditemukan")
+        return client, False
+    if docker is None:
+        raise RuntimeError("Docker SDK (modul 'docker') tidak terpasang.")
+    return docker.from_env(), True
 
-    status, networks = docker_request("GET", "/networks")
-    if status != 200 or not isinstance(networks, list):
-        raise RuntimeError(f"Gagal membaca jaringan Docker: status={status}")
-    for net in networks:
-        name = net.get("Name", "")
+
+def find_lab_network(client):
+    for net in client.networks.list():
+        name = getattr(net, "name", "") or ""
         if DEFAULT_NETWORK_KEYWORD in name:
-            return net.get("Id"), name
+            return net
     raise RuntimeError(f"Jaringan '{DEFAULT_NETWORK_KEYWORD}' tidak ditemukan")
 
 
-def is_container_connected(container_name, network_id=None):
-    client = _get_docker_client()
-    if client is not None:
+def find_container_by_mac(client, target_mac):
+    wanted = normalize_mac(target_mac)
+    net = find_lab_network(client)
+    net.reload()
+    containers = (net.attrs or {}).get("Containers", {}) or {}
+    for cid, cinfo in containers.items():
+        cmac = normalize_mac(cinfo.get("MacAddress", ""))
+        if cmac != wanted:
+            continue
+        cname = str(cinfo.get("Name", "")).lstrip("/")
+        cip = strip_cidr(cinfo.get("IPv4Address", ""))
+        labels = {}
         try:
-            if not network_id:
-                network_id, _ = find_lab_network()
-            net = client.networks.get(network_id)
-            net.reload()
-            containers = (net.attrs or {}).get("Containers", {}) or {}
-            for _, cinfo in containers.items():
-                cname = cinfo.get("Name", "")
-                if cname == container_name or container_name in cname:
-                    return True
-            return False
-        finally:
-            client.close()
+            cobj = client.containers.get(cid)
+            labels = ((cobj.attrs or {}).get("Config") or {}).get("Labels") or {}
+            if not cname:
+                cname = str(getattr(cobj, "name", "")).lstrip("/")
+        except Exception:
+            labels = {}
+        return {
+            "container_id": cid,
+            "container_name": cname,
+            "ipv4_address": cip,
+            "mac_address": cmac,
+            "labels": labels,
+            "network_id": net.id,
+            "network_name": net.name,
+        }
+    return None
 
-    if not network_id:
-        network_id, _ = find_lab_network()
-    status, net_info = docker_request("GET", f"/networks/{network_id}")
-    if status != 200:
-        return False
-    for _, cinfo in (net_info.get("Containers") or {}).items():
-        if cinfo.get("Name") == container_name or container_name in cinfo.get("Name", ""):
-            return True
-    return False
+
+def is_protected_or_unallowed(target_info):
+    cname = target_info.get("container_name", "")
+    cip = target_info.get("ipv4_address", "")
+    cmac = normalize_mac(target_info.get("mac_address", ""))
+    labels = target_info.get("labels") or {}
+
+    if cname in PROTECTED_CONTAINERS:
+        return True, f"Container terlindungi: {cname}"
+    if cip in PROTECTED_IPS:
+        return True, f"IP terlindungi: {cip}"
+    if cmac in PROTECTED_MACS:
+        return True, f"MAC terlindungi: {cmac}"
+    if str(labels.get(ISOLATABLE_LABEL_KEY, "")).lower() != ISOLATABLE_LABEL_VALUE:
+        return True, f"Container {cname} tidak memiliki label {ISOLATABLE_LABEL_KEY}={ISOLATABLE_LABEL_VALUE}"
+    return False, ""
 
 
 def get_current_mode():
@@ -210,7 +228,7 @@ def get_current_mode():
 
 
 def check_authorized_mac(service_ip, observed_mac):
-    cleaned_observed = (observed_mac or "").lower().replace(":", "").replace("-", "")
+    cleaned_observed = normalize_mac(observed_mac).replace(":", "").replace("-", "")
     for base in CONFIG_DIRS:
         if not base:
             continue
@@ -223,7 +241,7 @@ def check_authorized_mac(service_ip, observed_mac):
                 now_utc = datetime.now(timezone.utc)
                 for entry in entries:
                     entry_ip = entry.get("service_ip", "")
-                    entry_mac = entry.get("new_mac", "").lower().replace(":", "").replace("-", "")
+                    entry_mac = normalize_mac(entry.get("new_mac", "")).replace(":", "").replace("-", "")
                     if entry_ip == service_ip and entry_mac == cleaned_observed:
                         v_from = entry.get("valid_from")
                         v_until = entry.get("valid_until")
@@ -244,164 +262,265 @@ def check_authorized_mac(service_ip, observed_mac):
     return False, "Tidak ada otorisasi cocok"
 
 
-def isolate_attacker(rule_id="100501", observed_mac=ATTACKER_MAC, service_ip="172.28.0.30", test_id=None):
-    network_id, _ = find_lab_network()
-    client = _get_docker_client()
-    success = False
-    backend = "docker-sdk" if client is not None else "unix-socket"
-    if client is not None:
+def extract_alert_fields(alert):
+    alert_rule = alert.get("rule", {}) if isinstance(alert, dict) else {}
+    rule_id = str(alert_rule.get("id", "")) if isinstance(alert_rule, dict) else str(alert_rule or "")
+    alert_data = alert.get("data", {}) if isinstance(alert, dict) and isinstance(alert.get("data"), dict) else {}
+    arp_obj = alert_data.get("arp") if isinstance(alert_data.get("arp"), dict) else {}
+
+    target_mac = normalize_mac(arp_obj.get("src_mac") or alert_data.get("observed_mac") or "")
+    service_ip = str(arp_obj.get("src_ip") or alert_data.get("service_ip") or "172.28.0.30")
+    event_type = str(alert_data.get("event_type") or "")
+    test_id = str(alert_data.get("test_id") or "") or read_scenario_test_id()
+    return rule_id, target_mac, service_ip, event_type, test_id
+
+
+def perform_check_keys(keys, stdin_stream, stdout_stream):
+    req = {
+        "version": 1,
+        "origin": {"name": "arp-isolate", "module": "active-response"},
+        "command": "check_keys",
+        "parameters": {"keys": list(keys)},
+    }
+    stdout_stream.write(json.dumps(req, separators=(",", ":")) + "\n")
+    stdout_stream.flush()
+    reply_line = stdin_stream.readline()
+    if not reply_line:
+        return "abort"
+    try:
+        reply = json.loads(reply_line)
+        return str(reply.get("command", "abort")).strip().lower()
+    except Exception:
+        return "abort"
+
+
+def isolate_by_mac(target_mac, rule_id="100530", service_ip="172.28.0.30", test_id=None, docker_client=None):
+    mac_norm = normalize_mac(target_mac)
+    if not mac_norm or mac_norm == "unknown":
+        entry = log_decision(
+            action="aborted_no_target",
+            target="unknown",
+            rule_id=rule_id,
+            observed_mac=mac_norm,
+            service_ip=service_ip,
+            success=False,
+            test_id=test_id,
+            reason="MAC target kosong atau unknown",
+        )
+        return False, entry
+
+    if mac_norm in PROTECTED_MACS:
+        entry = log_decision(
+            action="rejected_protected",
+            target="protected-mac",
+            rule_id=rule_id,
+            observed_mac=mac_norm,
+            service_ip=service_ip,
+            success=False,
+            test_id=test_id,
+            reason=f"MAC {mac_norm} termasuk aset terlindungi",
+        )
+        return False, entry
+
+    client, should_close = get_docker_client(docker_client)
+    try:
+        target_info = find_container_by_mac(client, mac_norm)
+        if not target_info:
+            entry = log_decision(
+                action="aborted_no_target",
+                target="not_found",
+                rule_id=rule_id,
+                observed_mac=mac_norm,
+                service_ip=service_ip,
+                success=False,
+                test_id=test_id,
+                reason=f"Tidak ada container dengan MAC {mac_norm} pada jaringan {DEFAULT_NETWORK_KEYWORD}",
+            )
+            return False, entry
+
+        blocked, reason = is_protected_or_unallowed(target_info)
+        if blocked:
+            entry = log_decision(
+                action="rejected_protected",
+                target=target_info["container_name"],
+                rule_id=rule_id,
+                observed_mac=mac_norm,
+                service_ip=service_ip,
+                success=False,
+                test_id=test_id,
+                reason=reason,
+            )
+            return False, entry
+
+        net = client.networks.get(target_info["network_id"])
+        success = False
         try:
-            net = client.networks.get(network_id)
-            net.disconnect(ATTACKER_CONTAINER, force=True)
+            net.disconnect(target_info["container_name"], force=True)
             success = True
         except DockerAPIError as e:
             msg = str(e).lower()
             status = getattr(e, "status_code", 500) or 500
             if "not connected" in msg or status == 404:
                 success = True
-        finally:
-            client.close()
-    else:
-        status, resp = docker_request(
-            "POST",
-            f"/networks/{network_id}/disconnect",
-            {"Container": ATTACKER_CONTAINER, "Force": True},
+
+        if success:
+            state = load_state()
+            state[mac_norm] = {
+                "container_id": target_info["container_id"],
+                "container_name": target_info["container_name"],
+                "network_id": target_info["network_id"],
+                "network_name": target_info["network_name"],
+                "ipv4_address": target_info["ipv4_address"],
+                "mac_address": target_info["mac_address"],
+                "service_ip": service_ip,
+                "rule_id": str(rule_id),
+                "test_id": test_id or read_scenario_test_id(),
+                "isolated_at": utc_now_str(),
+            }
+            save_state(state)
+
+        entry = log_decision(
+            action="isolate",
+            target=target_info["container_name"],
+            rule_id=rule_id,
+            observed_mac=mac_norm,
+            service_ip=service_ip,
+            success=success,
+            test_id=test_id,
         )
-        success = status in (200, 204) or (status == 404 and "not connected" in str(resp).lower())
-
-    entry = log_decision(
-        action="isolate",
-        target=ATTACKER_CONTAINER,
-        rule_id=rule_id,
-        observed_mac=observed_mac,
-        service_ip=service_ip,
-        success=success,
-        test_id=test_id,
-        backend=backend,
-    )
-    return success, entry
-
-
-def restore_attacker(test_id=None):
-    network_id, _ = find_lab_network()
-    # Jangan menulis noise bila container sudah terhubung
-    if is_container_connected(ATTACKER_CONTAINER, network_id):
-        return True, {"action": "restore", "target": ATTACKER_CONTAINER, "success": True, "skipped": True}
-
-    client = _get_docker_client()
-    success = False
-    backend = "docker-sdk" if client is not None else "unix-socket"
-    if client is not None:
-        try:
-            net = client.networks.get(network_id)
-            net.connect(ATTACKER_CONTAINER, ipv4_address=ATTACKER_IP, mac_address=ATTACKER_MAC)
-            success = True
-        except DockerAPIError as e:
-            if "already exists" in str(e).lower():
-                success = True
-        finally:
+        return success, entry
+    finally:
+        if should_close:
             client.close()
+
+
+def restore_by_mac(target_mac=None, rule_id="timeout", test_id=None, docker_client=None):
+    state = load_state()
+    if target_mac:
+        macs_to_restore = [normalize_mac(target_mac)]
     else:
-        body = {
-            "Container": ATTACKER_CONTAINER,
-            "EndpointConfig": {
-                "IPAMConfig": {"IPv4Address": ATTACKER_IP},
-                "MacAddress": ATTACKER_MAC,
-            },
-        }
-        status, _ = docker_request("POST", f"/networks/{network_id}/connect", body)
-        success = status in (200, 204)
+        macs_to_restore = list(state.keys())
 
-    entry = log_decision(
-        action="restore",
-        target=ATTACKER_CONTAINER,
-        rule_id="manual",
-        observed_mac=ATTACKER_MAC,
-        service_ip="172.28.0.30",
-        success=success,
-        test_id=test_id,
-        backend=backend,
-    )
-    return success, entry
+    if not macs_to_restore:
+        return True, {"action": "restore", "success": True, "skipped": True, "reason": "Tidak ada state isolasi aktif"}
 
-
-def process_wazuh_input(raw_input):
+    client, should_close = get_docker_client(docker_client)
+    last_entry = None
+    all_ok = True
     try:
-        data = json.loads(raw_input)
+        for mac_norm in macs_to_restore:
+            rec = state.get(mac_norm)
+            if not rec:
+                continue
+            cname = rec["container_name"]
+            ip_addr = rec.get("ipv4_address")
+            mac_addr = rec.get("mac_address") or mac_norm
+            service_ip = rec.get("service_ip", "172.28.0.30")
+            try:
+                net = client.networks.get(rec["network_id"])
+            except Exception:
+                net = find_lab_network(client)
+
+            success = False
+            try:
+                kwargs = {}
+                if ip_addr:
+                    kwargs["ipv4_address"] = ip_addr
+                if mac_addr:
+                    kwargs["mac_address"] = mac_addr
+                net.connect(cname, **kwargs)
+                success = True
+            except DockerAPIError as e:
+                if "already exists" in str(e).lower():
+                    success = True
+
+            if success:
+                state.pop(mac_norm, None)
+                save_state(state)
+            else:
+                all_ok = False
+
+            last_entry = log_decision(
+                action="restore",
+                target=cname,
+                rule_id=rule_id,
+                observed_mac=mac_addr,
+                service_ip=service_ip,
+                success=success,
+                test_id=test_id or rec.get("test_id"),
+            )
+    finally:
+        if should_close:
+            client.close()
+
+    return all_ok, (last_entry or {"action": "restore", "success": True, "skipped": True})
+
+
+def handle_wazuh_protocol(raw_line, stdin_stream=None, stdout_stream=None, docker_client=None, use_handshake=True):
+    try:
+        data = json.loads(raw_line)
     except Exception as exc:
         return {"error": 1, "message": f"JSON stdin tidak valid: {exc}"}
 
-    command = data.get("command", "add")
+    command = str(data.get("command", "")).strip().lower()
     parameters = data.get("parameters", {}) if isinstance(data.get("parameters"), dict) else {}
     alert = parameters.get("alert", {}) if isinstance(parameters.get("alert"), dict) else {}
 
-    alert_rule = alert.get("rule", {})
-    alert_id = str(alert_rule.get("id", "")) if isinstance(alert_rule, dict) else str(alert_rule or "")
-    alert_data = alert.get("data", {}) if isinstance(alert.get("data"), dict) else {}
+    rule_id, target_mac, service_ip, event_type, test_id = extract_alert_fields(alert)
 
-    arp_obj = alert_data.get("arp") if isinstance(alert_data.get("arp"), dict) else {}
-    service_ip = arp_obj.get("src_ip") or alert_data.get("service_ip", "172.28.0.30")
-    observed_mac = arp_obj.get("src_mac") or alert_data.get("observed_mac", "")
-    event_type = alert_data.get("event_type", "")
-    test_id = alert_data.get("test_id") or read_scenario_test_id()
+    if command == "add":
+        if rule_id not in ALLOWED_RULE_IDS and event_type != "untrusted_arp_mapping":
+            return {"error": 0, "message": f"Diabaikan (rule {rule_id})"}
 
-    if alert_id not in ("100530", "100501") and event_type != "untrusted_arp_mapping":
-        return {"error": 0, "message": f"Diabaikan (rule {alert_id})"}
+        if not target_mac or target_mac == "unknown":
+            log_decision("aborted_no_target", "unknown", rule_id, target_mac, service_ip, False, test_id,
+                         reason="MAC target kosong atau unknown")
+            return {"error": 0, "message": "Dibatalkan (MAC tidak valid)"}
 
-    if not observed_mac or observed_mac.lower() == "unknown":
-        return {"error": 0, "message": "Diabaikan (MAC transient unknown)"}
+        if use_handshake and stdin_stream is not None and stdout_stream is not None:
+            decision = perform_check_keys([target_mac], stdin_stream, stdout_stream)
+            if decision != "continue":
+                return {"error": 0, "message": f"Dibatalkan oleh handshake check_keys ({decision})"}
 
-    current_mode = get_current_mode()
-    if current_mode in ("OBSERVE", "NORMAL"):
-        action = "skipped_observe" if current_mode == "OBSERVE" else "skipped_normal"
-        log_decision(
-            action=action,
-            target=ATTACKER_CONTAINER,
-            rule_id=alert_id,
-            observed_mac=observed_mac,
-            service_ip=service_ip,
-            success=True,
-            test_id=test_id,
-        )
-        return {"error": 0, "message": f"Mode {current_mode}: isolasi dilewati"}
+        current_mode = get_current_mode()
+        if current_mode in ("OBSERVE", "NORMAL"):
+            action = "skipped_observe" if current_mode == "OBSERVE" else "skipped_normal"
+            log_decision(action, target_mac, rule_id, target_mac, service_ip, True, test_id,
+                         reason=f"Mode {current_mode}")
+            return {"error": 0, "message": f"Mode {current_mode}: isolasi dilewati"}
 
-    is_auth, auth_reason = check_authorized_mac(service_ip, observed_mac)
-    if is_auth:
-        log_decision(
-            action="cancelled_authorized",
-            target=ATTACKER_CONTAINER,
-            rule_id=alert_id,
-            observed_mac=observed_mac,
-            service_ip=service_ip,
-            success=True,
-            test_id=test_id,
-        )
-        return {"error": 0, "message": f"Isolasi dibatalkan: {auth_reason}"}
+        is_auth, auth_reason = check_authorized_mac(service_ip, target_mac)
+        if is_auth:
+            log_decision("cancelled_authorized", target_mac, rule_id, target_mac, service_ip, True, test_id,
+                         reason=auth_reason)
+            return {"error": 0, "message": f"Isolasi dibatalkan: {auth_reason}"}
 
-    if observed_mac.lower() in PROTECTED_MACS:
-        return {"error": 1, "message": f"Ditolak: MAC {observed_mac} milik aset terlindungi"}
-
-    if command in ("add", "isolate"):
-        success, _ = isolate_attacker(
-            rule_id=alert_id,
-            observed_mac=observed_mac,
+        success, entry = isolate_by_mac(
+            target_mac=target_mac,
+            rule_id=rule_id,
             service_ip=service_ip,
             test_id=test_id,
+            docker_client=docker_client,
         )
-        return {"error": 0 if success else 1, "message": "Isolasi selesai" if success else "Isolasi gagal"}
+        return {"error": 0 if success else 1, "action": entry.get("action"), "target": entry.get("target")}
 
-    if command in ("delete", "restore"):
-        success, _ = restore_attacker(test_id=test_id)
-        return {"error": 0 if success else 1, "message": "Restore selesai"}
+    if command == "delete":
+        success, entry = restore_by_mac(
+            target_mac=target_mac or None,
+            rule_id=rule_id or "timeout",
+            test_id=test_id,
+            docker_client=docker_client,
+        )
+        return {"error": 0 if success else 1, "action": entry.get("action"), "target": entry.get("target")}
 
     return {"error": 0, "message": f"Tidak ada aksi untuk command={command}"}
 
 
 def main():
-    parser = argparse.ArgumentParser(description="ARP IDS Active Response Controller")
+    parser = argparse.ArgumentParser(description="ARP IDS Active Response Controller (Stateful & Dinamis)")
     parser.add_argument("--action", choices=["isolate", "restore", "status"], default=None)
     parser.add_argument("--mode", choices=list(VALID_MODES), default=None)
-    parser.add_argument("--target", default=ATTACKER_CONTAINER)
+    parser.add_argument("--mac", default=None, help="MAC target untuk aksi CLI")
     parser.add_argument("--test-id", default=None)
     args = parser.parse_args()
 
@@ -409,42 +528,43 @@ def main():
         os.environ["ARP_IDS_MODE_OVERRIDE"] = args.mode
 
     if args.action:
-        if args.target not in ALLOWED_TARGET_CONTAINERS:
-            sys.stderr.write(f"ERROR: Target '{args.target}' tidak ada di allowlist.\n")
-            sys.exit(1)
-
         current_mode = get_current_mode()
         if args.action == "isolate":
+            if not args.mac:
+                sys.stderr.write("ERROR: --mac wajib diisi untuk --action isolate.\n")
+                sys.exit(1)
             if current_mode in ("OBSERVE", "NORMAL"):
                 action = "skipped_observe" if current_mode == "OBSERVE" else "skipped_normal"
-                entry = log_decision(action, args.target, "manual", ATTACKER_MAC, "172.28.0.30", True, args.test_id)
+                entry = log_decision(action, args.mac, "manual", args.mac, "172.28.0.30", True, args.test_id)
                 print(json.dumps({"error": 0, "result": entry}))
                 sys.exit(0)
-            success, entry = isolate_attacker(rule_id="manual", test_id=args.test_id)
+            success, entry = isolate_by_mac(args.mac, rule_id="manual", test_id=args.test_id)
             print(json.dumps({"error": 0 if success else 1, "result": entry}))
             sys.exit(0 if success else 1)
 
         if args.action == "restore":
-            success, entry = restore_attacker(test_id=args.test_id)
+            success, entry = restore_by_mac(target_mac=args.mac, rule_id="manual", test_id=args.test_id)
             print(json.dumps({"error": 0 if success else 1, "result": entry}))
             sys.exit(0 if success else 1)
 
         if args.action == "status":
-            connected = is_container_connected(args.target)
+            state = load_state()
             print(json.dumps({
-                "container": args.target,
-                "connected": connected,
-                "status": "connected" if connected else "isolated",
                 "mode": current_mode,
-                "backend": "docker-sdk" if docker is not None else "unix-socket",
+                "active_isolations": state,
+                "backend": "docker-sdk",
             }))
             sys.exit(0)
 
     if not sys.stdin.isatty():
         raw = sys.stdin.readline().strip()
         if raw:
-            result = process_wazuh_input(raw)
-            print(json.dumps(result), flush=True)
+            result = handle_wazuh_protocol(
+                raw,
+                stdin_stream=sys.stdin,
+                stdout_stream=sys.stdout,
+                use_handshake=True,
+            )
             sys.exit(0 if result.get("error", 0) == 0 else 1)
 
     parser.print_help()

@@ -81,12 +81,28 @@ def wait_for_agents(api_password, timeout=90):
     raise RuntimeError("Tidak semua agent Wazuh (suricata-sensor, victim-arp-monitor, control-node) aktif (E-WZ-03).")
 
 
-def ensure_ar_agent_id(manager, agent_id):
+def ensure_ar_agent_id(manager, agent_id, ar_timeout=300):
     p = subprocess.run(
         ["docker", "exec", manager, "cat", "/var/ossec/etc/ossec.conf"],
         capture_output=True, text=True, check=True,
     )
     conf = p.stdout
+    cmd_target = (
+        "  <command>\n"
+        "    <name>arp-isolate</name>\n"
+        "    <executable>arp-isolate.py</executable>\n"
+        "    <timeout_allowed>yes</timeout_allowed>\n"
+        "  </command>"
+    )
+    cmd_pattern = re.compile(
+        r"  <command>\s*<name>arp-isolate</name>.*?</command>",
+        re.DOTALL,
+    )
+    if cmd_pattern.search(conf):
+        conf_updated = cmd_pattern.sub(cmd_target, conf, count=1)
+    else:
+        conf_updated = conf
+
     target_block = (
         "  <active-response>\n"
         "    <disabled>no</disabled>\n"
@@ -94,16 +110,17 @@ def ensure_ar_agent_id(manager, agent_id):
         "    <location>defined-agent</location>\n"
         f"    <agent_id>{agent_id}</agent_id>\n"
         "    <rules_id>100530</rules_id>\n"
+        f"    <timeout>{int(ar_timeout)}</timeout>\n"
         "  </active-response>"
     )
     pattern = re.compile(
         r"  <active-response>\s*<disabled>(?:yes|no)</disabled>\s*<command>arp-isolate</command>.*?</active-response>",
         re.DOTALL,
     )
-    if not pattern.search(conf):
+    if not pattern.search(conf_updated):
         raise RuntimeError("Blok <active-response> untuk arp-isolate tidak ditemukan di ossec.conf manager.")
 
-    new_conf = pattern.sub(target_block, conf, count=1)
+    new_conf = pattern.sub(target_block, conf_updated, count=1)
     if new_conf == conf:
         return False
 
@@ -187,7 +204,13 @@ def main():
     print(f"[OK] Agent aktif: suricata-sensor={agents['suricata-sensor']['id']}, "
           f"victim-arp-monitor={agents['victim-arp-monitor']['id']}, control-node={ctrl_id}")
 
-    changed = ensure_ar_agent_id(manager, ctrl_id)
+    ar_timeout_raw = os.environ.get("ARP_IDS_AR_TIMEOUT", "300").strip()
+    try:
+        ar_timeout = max(5, int(ar_timeout_raw))
+    except ValueError:
+        ar_timeout = 300
+
+    changed = ensure_ar_agent_id(manager, ctrl_id, ar_timeout=ar_timeout)
     if changed:
         print(f"[*] Mengaktifkan Active Response pada defined-agent control-node (ID {ctrl_id})...")
         subprocess.run(
