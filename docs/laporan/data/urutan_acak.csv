@@ -1,5 +1,1 @@
-pattern_id,sequence_order,step_index,scenario,test_id,mode,passed,status,duration_sec,evidence_dir,error
-pola-1,P-1 -> A -> I-1 -> N-1,1,P-1,sc-p1-20261202-112508,ENFORCE,True,LULUS,3.892,evidence/P-1/20261202-112508,
-pola-1,P-1 -> A -> I-1 -> N-1,2,A,sc-a-20261202-112516,NORMAL,True,LULUS,3.444,evidence/A/20261202-112516,
-pola-1,P-1 -> A -> I-1 -> N-1,3,I-1,sc-i1-20261202-112524,OBSERVE,True,LULUS,8.518,evidence/I-1/20261202-112524,
-pola-1,P-1 -> A -> I-1 -> N-1,4,N-1,sc-n1-20261202-112537,ENFORCE,True,LULUS,92.401,evidence/N-1/20261202-112537,
+pattern_id,sequence_order,step_index,scenario,polarity,outcome,test_id,mode,passed,status,evidence_dir,error

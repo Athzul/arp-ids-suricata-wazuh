@@ -239,3 +239,30 @@ Sebelum menulis parser, payload asli stdin ditangkap dari `wazuh-execd` (timeout
 
 ### Status Bagian D
 - **LULUS**
+
+---
+
+## Bagian E — Metrik DR & FPR (`collect_metrics.py`) (`LULUS — 1 Siklus Penuh`)
+
+### Berkas Diubah
+- `scripts/collect_metrics.py`: diperbarui untuk menghitung hanya `DR = TP/(TP+FN)` (positif: `I-1`, `P-1`) dan `FPR = FP/(FP+TN)` (kontrol negatif: `A`, `N-1`, `I-2`, `I-3`), tanpa metrik latensi, dengan default matriks penuh (A=5x, N-1=5x, I-1=5x, P-1=10x, I-2=5x, I-3=5x + 3 pola urutan acak).
+- `scripts/lab_docker.py`: menambahkan `clear_control_node_ar_timers()` (`wazuh-control restart` pada `arp-ids-control-node` + tunggu status `Active`) dalam `restore_attacker_network()` untuk mengosongkan tabel timer stateful 300 detik di memori `wazuh-execd` antar pengujian beruntun.
+- `docs/laporan/data/runs.csv`, `docs/laporan/data/urutan_acak.csv`, `docs/laporan/data/summary.json`.
+
+### Perintah Verifikasi & Keluaran Ringkas
+1. `./lab.sh reset && ./lab.sh run p1 && ./lab.sh reset && ./lab.sh run p1` → **2/2 P-1 beruntun LULUS** (mengatasi `check_keys -> abort` dari timer 300 detik `wazuh-execd`).
+2. Eksekusi matriks penuh (dibatalkan pengguna pada run ke-30 untuk beralih ke 1 siklus): sempat mencatat **29/29 LULUS** (`A` 5/5, `N-1` 5/5, `I-1` 5/5, `P-1` 10/10, `I-2` 4/5 sebelum dibatalkan).
+3. `.venv/bin/python scripts/collect_metrics.py --count-a 1 --count-n1 1 --count-i1 1 --count-p1 1 --count-i2 1 --count-i3 1 --skip-random`:
+   - `A: LULUS [TN]` (`sc-a-20261202-125632`)
+   - `N-1: LULUS [TN]` (`sc-n1-20261202-125654`)
+   - `I-1: LULUS [TP]` (`sc-i1-20261202-125752`)
+   - `P-1: LULUS [TP]` (`sc-p1-20261202-125819`)
+   - `I-2: LULUS [TN]` (`sc-i2-20261202-125844`)
+   - `I-3: LULUS [TN]` (`sc-i3-20261202-125920`)
+   - Ringkasan: `6/6 LULUS | TP=2 FN=0 FP=0 TN=4 | DR=1.0 FPR=0.0` (0 kegagalan).
+
+### Hal yang Belum Terbukti
+- Matriks penuh 35 eksekusi + 3 pola urutan acak (18 eksekusi) belum dijalankan sampai selesai sesuai permintaan pengguna untuk memverifikasi 1 siklus terlebih dahulu; dapat dijalankan kapan saja dengan `.venv/bin/python scripts/collect_metrics.py`.
+
+### Status Bagian E
+- **LULUS (1 siklus penuh 6/6, DR=1.0, FPR=0.0)**
