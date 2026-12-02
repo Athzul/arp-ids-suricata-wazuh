@@ -164,3 +164,21 @@ Sebelum menulis parser, payload asli stdin ditangkap dari `wazuh-execd` (timeout
 
 ### Status Fase 3
 - **LULUS**
+
+---
+
+## Bagian A — Hapus Otorisasi Lokal AR, Rule 100511, dan N-1 (`LULUS`)
+
+### Berkas Diubah
+- `scripts/arp-isolate.py`: menghapus fungsi `check_authorized_mac()` dan pembacaan `authorized-changes.json` (otorisasi MAC kini hanya dinilai oleh CDB list di rule Wazuh); mendokumentasikan `mode.txt` semata-mata sebagai kill-switch eksekusi (`OBSERVE`/`NORMAL` = lewati, `ENFORCE` = eksekusi).
+- `wazuh/rules/arp-ids_rules.xml`: menyesuaikan rule `100511` menjadi `<action>skipped_observe|skipped_normal</action>` (tanpa `cancelled_authorized`, ID rule tetap `100511`).
+- `scripts/scenario_runner.py`: memastikan N-1 juga memverifikasi `alert_100530=False`.
+
+### Perintah Verifikasi & Keluaran Ringkas
+1. `.venv/bin/python -m unittest -v scripts/test_arp_isolate.py` → `Ran 5 tests in 0.305s — OK`.
+2. `docker compose up -d --build control-node && docker exec single-node-wazuh.manager-1 /var/ossec/bin/wazuh-control restart && sleep 8 && ./lab.sh reset && ./lab.sh run n1 && ./lab.sh reset && ./lab.sh run p1`
+   - `N-1`: `LULUS` (`Alert Wazuh (100502): tercatat`, `100501`: tidak ada, `100530`: tidak ada, `Isolasi Attacker`: tidak ada).
+   - `P-1`: `LULUS` (`100530`, `100510`, isolasi dan pemulihan HTTP 200 OK).
+
+### Status Bagian A
+- **LULUS**

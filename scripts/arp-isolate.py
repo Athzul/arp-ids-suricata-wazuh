@@ -5,6 +5,8 @@ Stateful & dinamis:
 - Mengambil MAC dari alert.data.arp.src_mac (fallback observed_mac).
 - Mencari container bermac tersebut lewat inspeksi jaringan suricata-net (Docker SDK).
 - Menolak aset terlindungi dan container tanpa label arp-ids.isolatable=true.
+- Otorisasi MAC tidak lagi diperiksa di skrip ini (sumber tunggal: CDB list Wazuh).
+- Berkas mode.txt hanya berfungsi sebagai kill-switch eksekusi (OBSERVE/NORMAL = lewati, ENFORCE = eksekusi).
 - Mendukung protokol stateful Wazuh 4.x: handshake check_keys (continue/abort),
   command add (disconnect + simpan state) dan delete (connect kembali dengan IP/MAC asli).
 """
@@ -208,6 +210,7 @@ def is_protected_or_unallowed(target_info):
 
 
 def get_current_mode():
+    """Membaca mode.txt sebagai kill-switch eksekusi AR (NORMAL/OBSERVE = lewati, ENFORCE = eksekusi)."""
     override = os.environ.get("ARP_IDS_MODE_OVERRIDE", "").strip().upper()
     if override in VALID_MODES:
         return override
@@ -225,41 +228,6 @@ def get_current_mode():
                 pass
     mode = os.environ.get("ARP_IDS_MODE", "").strip().upper()
     return mode if mode in VALID_MODES else "ENFORCE"
-
-
-def check_authorized_mac(service_ip, observed_mac):
-    cleaned_observed = normalize_mac(observed_mac).replace(":", "").replace("-", "")
-    for base in CONFIG_DIRS:
-        if not base:
-            continue
-        auth_file = os.path.join(base, "authorized-changes.json")
-        if os.path.isfile(auth_file):
-            try:
-                with open(auth_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                entries = data.get("authorizations", []) if isinstance(data, dict) else data
-                now_utc = datetime.now(timezone.utc)
-                for entry in entries:
-                    entry_ip = entry.get("service_ip", "")
-                    entry_mac = normalize_mac(entry.get("new_mac", "")).replace(":", "").replace("-", "")
-                    if entry_ip == service_ip and entry_mac == cleaned_observed:
-                        v_from = entry.get("valid_from")
-                        v_until = entry.get("valid_until")
-                        if v_until == "permanent" or not v_until:
-                            return True, f"Otorisasi permanen ({entry.get('test_id')})"
-                        if v_from and v_until:
-                            try:
-                                dt_from = datetime.fromisoformat(v_from.replace("Z", "+00:00"))
-                                dt_until = datetime.fromisoformat(v_until.replace("Z", "+00:00"))
-                                if dt_from <= now_utc <= dt_until:
-                                    return True, f"Otorisasi aktif ({entry.get('test_id')})"
-                                return False, f"Otorisasi kedaluwarsa ({entry.get('test_id')})"
-                            except Exception:
-                                return True, f"Otorisasi cocok ({entry.get('test_id')})"
-                        return True, f"Otorisasi cocok ({entry.get('test_id')})"
-            except Exception as exc:
-                return False, f"Gagal membaca authorized-changes.json: {exc}"
-    return False, "Tidak ada otorisasi cocok"
 
 
 def extract_alert_fields(alert):
@@ -486,14 +454,8 @@ def handle_wazuh_protocol(raw_line, stdin_stream=None, stdout_stream=None, docke
         if current_mode in ("OBSERVE", "NORMAL"):
             action = "skipped_observe" if current_mode == "OBSERVE" else "skipped_normal"
             log_decision(action, target_mac, rule_id, target_mac, service_ip, True, test_id,
-                         reason=f"Mode {current_mode}")
+                         reason=f"Kill-switch mode {current_mode}")
             return {"error": 0, "message": f"Mode {current_mode}: isolasi dilewati"}
-
-        is_auth, auth_reason = check_authorized_mac(service_ip, target_mac)
-        if is_auth:
-            log_decision("cancelled_authorized", target_mac, rule_id, target_mac, service_ip, True, test_id,
-                         reason=auth_reason)
-            return {"error": 0, "message": f"Isolasi dibatalkan: {auth_reason}"}
 
         success, entry = isolate_by_mac(
             target_mac=target_mac,

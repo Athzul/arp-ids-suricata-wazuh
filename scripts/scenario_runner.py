@@ -157,10 +157,12 @@ def run_scenario_n1(test_id="", service_ip=SERVICE_IP, old_mac=BASELINE_SERVER_M
     _fire(hooks, "alert_seen", ctx)
     time.sleep(3)
     al_501 = has_alert_for_test_id(test_id, "100501")
+    al_530 = has_alert_for_test_id(test_id, "100530")
     att_conn = is_attacker_connected()
     details += [f"srv_ok={srv_ok}", f"http={http_code}", f"neighbor={raw_neigh}",
-                f"alert_100502={bool(al_502)}", f"alert_100501={al_501}", f"attacker_connected={att_conn}"]
-    passed = srv_ok and http_code == "200" and mac == new_mac.lower() and bool(al_502) and not al_501 and att_conn
+                f"alert_100502={bool(al_502)}", f"alert_100501={al_501}", f"alert_100530={al_530}",
+                f"attacker_connected={att_conn}"]
+    passed = srv_ok and http_code == "200" and mac == new_mac.lower() and bool(al_502) and not al_501 and not al_530 and att_conn
     err = None if passed else "Validasi perubahan MAC sah di Wazuh gagal (E-SC-N1). Lihat detail teknis."
     rows = [
         {"label": "Redeploy Server A", "value": f"{new_mac} (IP {service_ip})" if srv_ok else "gagal"},
