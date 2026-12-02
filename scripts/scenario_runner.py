@@ -233,14 +233,23 @@ def run_scenario_i1(hooks=None):
 
 
 def run_scenario_p1(hooks=None):
-    ts, rel_dir, _ = make_evidence_dir("P-1")
+    ts, rel_dir, abs_dir = make_evidence_dir("P-1")
     test_id = f"sc-p1-{ts}"
     started = _utc_iso()
-    ctx = {"test_id": test_id, "started_at": started, "scenario": "P-1"}
+    pcap_container = f"/evidence/P-1/{ts}/mitm.pcap"
+    pcap_host = os.path.join(abs_dir, "mitm.pcap")
+    pcap_rel = f"evidence/P-1/{ts}/mitm.pcap"
+    ctx = {"test_id": test_id, "started_at": started, "scenario": "P-1", "pcap_rel": pcap_rel, "pcap_host": pcap_host}
     details = [f"test_id={test_id} scenario=P-1 mode=ENFORCE"]
     write_scenario_state(test_id, "P-1", "ENFORCE")
     _fire(hooks, "before_start", ctx)
     init_arp = count_file_lines(VICTIM_ARP_LOG)
+    exec_container(
+        "arp-ids-attacker",
+        ["tcpdump", "-i", "any", "-s", "0", "-w", pcap_container, "tcp", "port", "80"],
+        detach=True,
+    )
+    time.sleep(0.5)
     exec_container("arp-ids-attacker", ["python3", "/app/mitm_attack.py", "--action", "poison-once"])
     _fire(hooks, "attack_active", ctx)
     time.sleep(2)
@@ -259,15 +268,24 @@ def run_scenario_p1(hooks=None):
     exec_container("arp-ids-victim", ["ip", "neigh", "del", SERVICE_IP, "dev", "eth0"])
     http_after = victim_http_get()
     mac_after, raw_after = get_victim_neighbor()
-    ctx.update({"http_after": http_after, "mac_after": mac_after})
+    login_after_ok, _ = victim_dummy_login(f"{test_id}-post-iso")
+    time.sleep(1)
+    exec_container("arp-ids-attacker", ["pkill", "-INT", "-f", "tcpdump"])
+    time.sleep(1)
+    cred_after = extract_credentials_from_pcap(pcap_host)
+    pcap_clean = os.path.isfile(pcap_host) and (not bool(cred_after.get("found")))
+    ctx.update({"http_after": http_after, "mac_after": mac_after, "login_after_ok": login_after_ok, "pcap_clean": pcap_clean})
     _fire(hooks, "recovered", ctx)
     details += [f"suricata_alert_wazuh={bool(suri_al)}", f"victim_monitor={bool(mon_ev)}",
                 f"alert_100530={bool(al_530)}", f"resp_isolate={bool(resp_iso)}",
                 f"alert_100510={bool(al_510)}", f"isolated={isolated}",
-                f"http_after={http_after}", f"neighbor_after={raw_after}"]
+                f"http_after={http_after}", f"neighbor_after={raw_after}",
+                f"login_after_ok={login_after_ok}", f"pcap_exists={os.path.isfile(pcap_host)}",
+                f"pcap_credentials_found={bool(cred_after.get('found'))}"]
     passed = (bool(suri_al) and bool(mon_ev) and bool(al_530) and bool(resp_iso)
-              and bool(al_510) and isolated and http_after == "200" and mac_after == BASELINE_SERVER_MAC)
-    err = None if passed else "Deteksi korelasi (100530) atau isolasi otomatis Active Response belum lengkap (E-SC-P1). Lihat detail teknis."
+              and bool(al_510) and isolated and http_after == "200"
+              and mac_after == BASELINE_SERVER_MAC and login_after_ok and pcap_clean)
+    err = None if passed else "Deteksi korelasi (100530), isolasi otomatis, atau bukti pasca-isolasi belum lengkap (E-SC-P1). Lihat detail teknis."
     rows = [
         {"label": "Alert Suricata di Wazuh", "value": f"tercatat ({ATTACKER_MAC})" if suri_al else "tidak ditemukan"},
         {"label": "Monitor Host (Victim)", "value": "perubahan tidak sah tercatat" if mon_ev else "tidak ditemukan"},
@@ -276,9 +294,11 @@ def run_scenario_p1(hooks=None):
         {"label": "Isolasi Attacker", "value": "terputus dari suricata-net" if isolated else "masih terhubung"},
         {"label": "Pemulihan ARP Victim", "value": f"{mac_after} (sesuai trusted binding)" if mac_after == BASELINE_SERVER_MAC else mac_after},
         {"label": "Pemulihan HTTP → Server A", "value": f"{http_after} OK" if http_after == "200" else f"gagal ({http_after})"},
+        {"label": "Login Ulang Pasca-Isolasi", "value": "berhasil langsung ke Server A" if login_after_ok else "gagal"},
+        {"label": "PCAP Attacker Pasca-Isolasi", "value": "aman (tidak ada login baru di mitm.pcap)" if pcap_clean else "terbocor / PCAP tidak valid"},
     ]
     res = build_result("P-1", "Unauthorized ARP Poisoning", "ENFORCE", test_id, rows, passed, err, rel_dir, details,
-                       extra={"started_at": started, "wazuh_alerts": get_alerts_for_test_id(test_id)})
+                       extra={"started_at": started, "wazuh_alerts": get_alerts_for_test_id(test_id), "pcap_rel": pcap_rel})
     ctx["result"] = res
     _fire(hooks, "done", ctx)
     return res

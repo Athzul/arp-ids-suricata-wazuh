@@ -202,3 +202,22 @@ Sebelum menulis parser, payload asli stdin ditangkap dari `wazuh-execd` (timeout
 
 ### Status Bagian B
 - **LULUS**
+
+---
+
+## Bagian C — Verifikasi Login Ulang & PCAP Pasca-Isolasi di P-1 (`LULUS`)
+
+### Berkas Diubah
+- `scripts/scenario_runner.py`: pada `run_scenario_p1`, menjalankan `tcpdump -i any -s 0 -w /evidence/P-1/<ts>/mitm.pcap tcp port 80` di `arp-ids-attacker`, lalu setelah isolasi dan pemulihan ARP Victim menjalankan `victim_dummy_login(f"{test_id}-post-iso")`, menghentikan `tcpdump`, dan memverifikasi lewat `extract_credentials_from_pcap` bahwa `mitm.pcap` tidak berisi kredensial/login baru.
+
+### Perintah Verifikasi & Keluaran Ringkas
+- `./lab.sh reset && ./lab.sh run p1`:
+  - `Isolasi Attacker: terputus dari suricata-net`
+  - `Pemulihan ARP Victim: 02:42:ac:1c:00:1e (sesuai trusted binding)`
+  - `Pemulihan HTTP → Server A: 200 OK`
+  - `Login Ulang Pasca-Isolasi: berhasil langsung ke Server A`
+  - `PCAP Attacker Pasca-Isolasi: aman (tidak ada login baru di mitm.pcap)`
+  - `Hasil: LULUS`
+
+### Status Bagian C
+- **LULUS**
