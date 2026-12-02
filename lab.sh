@@ -155,17 +155,26 @@ cmd_ui() {
   exec "$PY_BIN" "$SCRIPT_DIR/gui/app.py"
 }
 
+cmd_bersih() {
+  ensure_docker
+  ensure_python
+  ensure_dirs
+  exec "$PY_BIN" "$SCRIPT_DIR/scripts/lab_cleanup.py" "$@"
+}
+
 usage() {
   cat <<EOF
 Penggunaan: ./lab.sh <perintah>
 
 Perintah:
-  up                    Menyalakan Wazuh & container lab, bootstrap agent & dashboard
-  down [-v]             Menghentikan container lab & Wazuh (-v menghapus volume)
-  status                Menampilkan status container lab & Wazuh
-  reset                 Mengembalikan kondisi lab ke baseline bersih
-  run <a|n1|i1|p1|all>  Menjalankan skenario pengujian
-  ui                    Menjalankan Panel Kontrol web di http://127.0.0.1:5000
+  up                             Menyalakan Wazuh & container lab, bootstrap agent & dashboard
+  down [-v]                      Menghentikan container lab & Wazuh (-v menghapus volume)
+  status                         Menampilkan status container lab & Wazuh
+  reset                          Mengembalikan kondisi lab ke baseline bersih
+  run <a|n1|i1|i2|i3|p1|all>     Menjalankan skenario pengujian
+  bersih [--sedang|--total] [--dry-run]
+                                 Mengarsipkan evidence/, menghapus wazuh-alerts-*, dan reset_state
+  ui                             Menjalankan Panel Kontrol web di http://127.0.0.1:5000
 EOF
 }
 
@@ -175,6 +184,7 @@ case "${1:-}" in
   status) shift; cmd_status "$@" ;;
   reset)  shift; cmd_reset "$@" ;;
   run)    shift; cmd_run "$@" ;;
+  bersih) shift; cmd_bersih "$@" ;;
   ui)     shift; cmd_ui "$@" ;;
   *)      usage; exit 1 ;;
 esac

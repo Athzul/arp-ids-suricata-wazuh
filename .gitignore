@@ -7,6 +7,7 @@ wazuh-docker/single-node/config/wazuh_indexer_ssl_certs/*
 
 # Output runtime simulasi
 evidence/
+evidence-arsip-*/
 logs/
 
 # Python & artefak build

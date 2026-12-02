@@ -221,3 +221,21 @@ Sebelum menulis parser, payload asli stdin ditangkap dari `wazuh-execd` (timeout
 
 ### Status Bagian C
 - **LULUS**
+
+---
+
+## Bagian D — Perintah `./lab.sh bersih` (`LULUS`)
+
+### Berkas Diubah / Dibuat
+- `scripts/lab_cleanup.py`: implementasi `--sedang`, `--total`, `--dry-run`, dan konfirmasi interaktif (`Ketik 'YA' untuk melanjutkan pembersihan`). Mengarsipkan `evidence/` ke `evidence-arsip-<tanggal-jam>/` tanpa menghapus direktori `evidence/`, menghapus HANYA indeks berawalan `wazuh-alerts-` di Wazuh Indexer (tanpa menyentuh indeks `.kibana*`, `wazuh-monitoring-*`, dsb.), dan menjalankan `reset_state()`.
+- `lab.sh`: menambahkan subperintah `bersih`.
+- `.gitignore`: menambahkan `evidence-arsip-*/`.
+
+### Perintah Verifikasi & Keluaran Ringkas
+1. `./lab.sh bersih --sedang --dry-run` → menampilkan rencana arsip + 6 indeks `wazuh-alerts-*` + 21 indeks lain tetap aman (`[DRY-RUN] Tidak ada perubahan yang dilakukan.`).
+2. `./lab.sh bersih --total --dry-run` → menampilkan rencana penuh termasuk log runtime tanpa mengubah apa pun.
+3. `echo "TIDAK" | ./lab.sh bersih --sedang` → `[BATAL] Pembersihan dibatalkan oleh pengguna.`
+4. `echo "YA" | ./lab.sh bersih --sedang` → `[OK] Arsip selesai: 7 item dipindahkan ke evidence-arsip-20261202-121043/`, `[OK] Indeks wazuh-alerts-* dihapus: 6`, `[OK] Indeks lain tetap utuh: 21 indeks`, `[OK] reset_state selesai: LULUS`, dan `evidence/baseline-sebelum` tetap utuh.
+
+### Status Bagian D
+- **LULUS**
