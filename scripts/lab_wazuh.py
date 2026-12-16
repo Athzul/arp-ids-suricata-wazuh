@@ -141,19 +141,28 @@ def wait_for_alert(test_id, rule_id, timeout=30, agent_name=None):
     return None
 
 
-def get_alerts_for_test_id(test_id, limit=10):
+def get_alerts_for_test_id(test_id, limit=10, since_iso=None):
     matched = []
+    since_dt = _parse_iso_ts(since_iso) if since_iso else None
     for al in read_manager_alerts(tail_lines=400):
-        if (al.get("data") or {}).get("test_id") == test_id:
-            rule = al.get("rule") or {}
+        rule = al.get("rule") or {}
+        rid = str(rule.get("id", ""))
+        data = al.get("data") or {}
+        tid_match = data.get("test_id") == test_id
+        corr_match = False
+        if not tid_match and rid == "100530" and since_dt is not None:
+            al_dt = _parse_iso_ts(al.get("timestamp"))
+            if al_dt is not None and (since_dt.timestamp() - 2 <= al_dt.timestamp() <= since_dt.timestamp() + 60):
+                corr_match = True
+        if tid_match or corr_match:
             agent = al.get("agent") or {}
             matched.append({
                 "timestamp": al.get("timestamp", ""),
-                "rule_id": str(rule.get("id", "")),
+                "rule_id": rid,
                 "level": rule.get("level", 0),
                 "description": rule.get("description", ""),
                 "agent": agent.get("name", ""),
-                "data": al.get("data") or {},
+                "data": data,
             })
     return matched[-limit:]
 

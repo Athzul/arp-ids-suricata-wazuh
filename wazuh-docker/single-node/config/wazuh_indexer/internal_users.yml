@@ -11,14 +11,14 @@ _meta:
 ## Demo users
 
 admin:
-  hash: "$2y$12$ASDrLov5akp.X6ASO6avxe/Fdsp.2Jq.VNUYzX6333lRAw69.BtfG"
+  hash: "$2y$12$vXsCEB9yMlQhrmF.qzqr3eOadBAf32Yurd43CTReRYB3EHCnkkaEW"
   reserved: true
   backend_roles:
   - "admin"
   description: "Demo admin user"
 
 kibanaserver:
-  hash: "$2y$12$fsS9GNMOmdh1M/gGF4kuDugCruhsRR9ccmKFC0/OPMl1uQIVxrAIi"
+  hash: "$2y$12$84s81x4jHtfBt5aZSP.SQuvrlx/qB3e47Fmq5e4hZ2.fN54fZeRkC"
   reserved: true
   description: "Demo kibanaserver user"
 

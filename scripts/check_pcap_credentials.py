@@ -121,33 +121,47 @@ def extract_credentials_from_pcap(pcap_path):
     if rdpcap:
         try:
             packets = rdpcap(pcap_path)
+            flow_req = {}
             for idx, pkt in enumerate(packets):
                 if Raw in pkt and IP in pkt:
                     payload = bytes(pkt[Raw].load)
+                    text = payload.decode("utf-8", errors="replace")
+                    flow = (pkt[IP].src, pkt[TCP].sport if TCP in pkt else 0, pkt[IP].dst, pkt[TCP].dport if TCP in pkt else 0)
+                    first_line = text.splitlines()[0].strip() if text.splitlines() else ""
+                    if first_line.startswith(("POST ", "GET ")):
+                        flow_req[flow] = first_line
+
                     parsed_http = parse_http_payload(payload)
-                    if parsed_http and parsed_http.get("parameters"):
-                        params = parsed_http["parameters"]
-                        u = params.get("username")
-                        p = params.get("password")
-                        if u or p:
-                            pkt_time = datetime.fromtimestamp(float(pkt.time), timezone.utc).isoformat()
-                            src_mac = pkt[Ether].src if Ether in pkt else "unknown"
-                            dst_mac = pkt[Ether].dst if Ether in pkt else "unknown"
-                            entry = {
-                                "packet_index": idx + 1,
-                                "timestamp": pkt_time,
-                                "src_ip": pkt[IP].src,
-                                "dst_ip": pkt[IP].dst,
-                                "src_mac": src_mac,
-                                "dst_mac": dst_mac,
-                                "http_request": parsed_http["request_line"],
-                                "extracted_username": u,
-                                "extracted_password": p,
-                                "raw_body": parsed_http["body_raw"],
-                                "match_expected": (u == expected.get("username") and p == expected.get("password"))
-                            }
-                            results.append(entry)
-        except Exception as e:
+                    params = parsed_http.get("parameters", {}) if parsed_http else {}
+                    req_line = parsed_http["request_line"] if parsed_http else flow_req.get(flow, "POST /login HTTP/1.1")
+                    raw_body = parsed_http["body_raw"] if parsed_http else text.strip()
+
+                    # Handle split TCP packet where POST body arrives separately from headers
+                    if not params and "username=" in text and "password=" in text:
+                        parsed_qs = urllib.parse.parse_qs(text.strip())
+                        params = {k: (v[0] if v else "") for k, v in parsed_qs.items()}
+
+                    u = params.get("username")
+                    p = params.get("password")
+                    if u or p:
+                        pkt_time = datetime.fromtimestamp(float(pkt.time), timezone.utc).isoformat()
+                        src_mac = pkt[Ether].src if Ether in pkt else "unknown"
+                        dst_mac = pkt[Ether].dst if Ether in pkt else "unknown"
+                        entry = {
+                            "packet_index": idx + 1,
+                            "timestamp": pkt_time,
+                            "src_ip": pkt[IP].src,
+                            "dst_ip": pkt[IP].dst,
+                            "src_mac": src_mac,
+                            "dst_mac": dst_mac,
+                            "http_request": req_line,
+                            "extracted_username": u,
+                            "extracted_password": p,
+                            "raw_body": raw_body,
+                            "match_expected": (u == expected.get("username") and p == expected.get("password")),
+                        }
+                        results.append(entry)
+        except Exception:
             pass
 
     # Fallback raw byte scan if Scapy didn't find or is not available
@@ -176,6 +190,7 @@ def extract_credentials_from_pcap(pcap_path):
             "expected_source": CREDENTIALS_FILE,
             "expected_user": expected.get("username"),
             "best_match": best_match,
+            "matches": results,
             "all_matches": results
         }
     else:

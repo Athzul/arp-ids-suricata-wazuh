@@ -1,51 +1,9 @@
-<!-- Local rules -->
-<group name="local,syslog,sshd,arp_ids,">
+<!-- Local rules (Aturan ARP-IDS berada di /var/ossec/etc/rules/arp-ids_rules.xml) -->
+<group name="local,syslog,sshd,">
   <rule id="100001" level="5">
     <if_sid>5716</if_sid>
     <srcip>1.1.1.1</srcip>
     <description>sshd: authentication failed from IP 1.1.1.1.</description>
     <group>authentication_failed,pci_dss_10.2.4,pci_dss_10.2.5,</group>
-  </rule>
-
-  <!-- Overwrite 86600 so it strictly identifies Suricata messages (requires in_iface) -->
-  <rule id="86600" level="0" overwrite="yes">
-    <decoded_as>json</decoded_as>
-    <field name="timestamp">\.+</field>
-    <field name="event_type">\.+</field>
-    <field name="in_iface">\.+</field>
-    <description>Suricata messages.</description>
-    <options>no_full_log</options>
-  </rule>
-
-  <!-- Suricata eve.json ARP Telemetry (Suricata parent rule 86600) -->
-  <rule id="100500" level="3">
-    <if_sid>86600</if_sid>
-    <field name="event_type">^arp$</field>
-    <description>Suricata ARP telemetry received</description>
-  </rule>
-
-  <!-- Victim ARP Monitor: Baseline observation -->
-  <rule id="100503" level="2">
-    <decoded_as>json</decoded_as>
-    <field name="event_type">^neighbor_observation$</field>
-    <description>Victim ARP baseline observation received</description>
-  </rule>
-
-  <!-- Victim ARP Monitor: Untrusted ARP mapping (auth_key not found in authorized-mac CDB list) -->
-  <rule id="100501" level="10">
-    <decoded_as>json</decoded_as>
-    <field name="event_type">^neighbor_change$|^untrusted_arp_mapping$</field>
-    <field name="observed_mac" negate="yes">^unknown$</field>
-    <list field="auth_key" lookup="not_match_key">etc/lists/authorized-mac</list>
-    <description>Untrusted victim ARP mapping observed for $(service_ip): $(observed_mac)</description>
-  </rule>
-
-  <!-- Victim ARP Monitor: Authorized MAC change (auth_key found in authorized-mac CDB list) -->
-  <rule id="100502" level="2">
-    <decoded_as>json</decoded_as>
-    <field name="event_type">^neighbor_change$|^untrusted_arp_mapping$</field>
-    <field name="observed_mac" negate="yes">^unknown$</field>
-    <list field="auth_key" lookup="match_key">etc/lists/authorized-mac</list>
-    <description>Authorized MAC mapping observed for $(service_ip): $(observed_mac)</description>
   </rule>
 </group>

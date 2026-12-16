@@ -9,6 +9,14 @@ wazuh-docker/single-node/config/wazuh_indexer_ssl_certs/*
 evidence/
 evidence-arsip-*/
 logs/
+*.log
+
+# Dokumentasi non-kode & artefak tugas besar
+docs/
+*.pdf
+*.pptx
+*.docx
+*.drawio
 
 # Python & artefak build
 __pycache__/
