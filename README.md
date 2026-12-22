@@ -1,88 +1,88 @@
-# ARP-IDS: Deteksi & Mitigasi ARP Spoofing Berbasis Suricata + Wazuh SIEM
+# ARP-IDS: Automated ARP Spoofing Detection & Mitigation (Suricata + Wazuh SIEM)
 
-Proyek Tugas Besar Keamanan Jaringan (Kelompok 7) — sistem deteksi dan mitigasi otomatis serangan **ARP Spoofing / MITM** menggunakan **korelasi bukti ganda (Suricata + Endpoint Monitor)** dan **daftar otorisasi CDB** pada **Wazuh SIEM** dengan **Active Response** berbasis Docker.
+A containerized Layer-2 network intrusion detection and automated mitigation lab that detects and isolates **ARP Spoofing / Man-in-the-Middle (MITM)** attacks using **dual-evidence correlation** (**Suricata IDS** + **Linux endpoint ARP monitoring**) and **CDB authorization lists** in **Wazuh SIEM**, backed by Docker-based **Active Response**.
 
 ---
 
-## 1. Arsitektur & Topologi Container
+## 1. Architecture & Container Topology
 
-Seluruh aktor berjalan sebagai container Docker nyata pada jaringan Layer-2 terisolasi `suricata-net` (`172.28.0.0/24`) yang didefinisikan di `compose.yaml`:
+All actors run as real Docker containers on an isolated Layer-2 bridge network (`suricata-net`, `172.28.0.0/24`) defined in `compose.yaml`:
 
-| Peran | Container | IP Address | MAC Address |
+| Role | Container | IP Address | MAC Address |
 | :--- | :--- | :--- | :--- |
-| **Host Sah (Victim)** | `arp-ids-victim` | `172.28.0.10` | `02:42:ac:1c:00:0a` |
-| **Penyerang (Attacker)** | `arp-ids-attacker` | `172.28.0.20` | `02:42:ac:1c:00:14` |
+| **Legitimate Host (Victim)** | `arp-ids-victim` | `172.28.0.10` | `02:42:ac:1c:00:0a` |
+| **Attacker** | `arp-ids-attacker` | `172.28.0.20` | `02:42:ac:1c:00:14` |
 | **Server A (Baseline)** | `arp-ids-server` | `172.28.0.30` | `02:42:ac:1c:00:1e` |
-| **Server A (Redeploy N-1)** | `arp-ids-server` | `172.28.0.30` | `02:42:ac:1c:00:28` |
-| **Network Sensor** | `arp-ids-suricata` | *(share `victim`)* | — |
-| **Endpoint Sensor** | `arp-ids-victim-monitor` | *(share `victim`)* | — |
+| **Server A (Authorized Redeploy N-1)** | `arp-ids-server` | `172.28.0.30` | `02:42:ac:1c:00:28` |
+| **Network Sensor** | `arp-ids-suricata` | *(shares `victim` netns)* | — |
+| **Endpoint Sensor** | `arp-ids-victim-monitor` | *(shares `victim` netns)* | — |
 | **Active Response Node** | `arp-ids-control-node` | *(network `arpids-siem`)* | — |
 | **SIEM Stack** | `single-node-wazuh.*` | `localhost:5601` / `55000` | — |
 
 ---
 
-## 2. Cara Menjalankan Lab (`./lab.sh`)
+## 2. Running the Lab (`./lab.sh`)
 
-Semua operasional lab dibungkus dalam `./lab.sh`:
+All lab lifecycle operations are wrapped in `./lab.sh`:
 
 ```bash
-# 1. Menyalakan Wazuh, container lab, bootstrap agent & impor dashboard
+# 1. Start Wazuh, lab containers, bootstrap agents, and import dashboards
 ./lab.sh up
 
-# 2. Mengecek status seluruh container lab & Wazuh
+# 2. Check the health/status of all lab and Wazuh containers
 ./lab.sh status
 
-# 3. Menjalankan Panel Kontrol Web di http://127.0.0.1:5000
+# 3. Launch the Flask web control panel at http://127.0.0.1:5000
 ./lab.sh ui
 
-# 4. Menjalankan seluruh rangkaian skenario demo lewat CLI
-#    Urutan: A -> N-1 -> Reset -> I-1 -> Reset -> P-1
+# 4. Run the full demo scenario suite via CLI
+#    Sequence: A -> N-1 -> Reset -> I-1 -> Reset -> P-1
 ./lab.sh run all
 
-# 5. Menjalankan skenario tertentu (selalu reset sebelum berpindah skenario manual)
+# 5. Run individual scenarios (always reset before switching manually)
 ./lab.sh reset
 ./lab.sh run a     # Baseline (NORMAL)
-./lab.sh run n1    # Perubahan MAC Sah (ENFORCE)
-./lab.sh run i1    # Credential Exposure / MITM PCAP (OBSERVE)
-./lab.sh run i2    # Kontrol Negatif: Bukti Jaringan Saja (ENFORCE)
-./lab.sh run i3    # Kontrol Negatif: Bukti Endpoint Saja (ENFORCE)
-./lab.sh run p1    # ARP Poisoning Tidak Sah + Isolasi Otomatis (ENFORCE)
+./lab.sh run n1    # Authorized MAC change (ENFORCE)
+./lab.sh run i1    # Credential exposure / MITM PCAP capture (OBSERVE)
+./lab.sh run i2    # Negative control: network evidence only (ENFORCE)
+./lab.sh run i3    # Negative control: endpoint evidence only (ENFORCE)
+./lab.sh run p1    # Unauthorized ARP poisoning + automated isolation (ENFORCE)
 
-# 6. Membersihkan evidence & index Wazuh (opsional: --dry-run)
+# 6. Clean up evidence and Wazuh indices (optional: --dry-run)
 ./lab.sh bersih --dry-run
 
-# 7. Menghentikan lab (-v untuk menghapus volume)
+# 7. Stop and tear down the lab (add -v to remove volumes)
 ./lab.sh down
 ```
 
-### Akses Web
-- **Panel Kontrol Simulasi:** `http://127.0.0.1:5000` *(jalankan `./lab.sh ui` terlebih dahulu)*
-- **Wazuh Dashboard:** `https://localhost:5601` *(HTTPS self-signed)*
+### Web Interfaces
+- **Simulation Control Panel:** `http://127.0.0.1:5000` *(start with `./lab.sh ui`)*
+- **Wazuh Dashboard:** `https://localhost:5601` *(self-signed HTTPS)*
 
 ---
 
-## 3. Peta File Penting
+## 3. Repository Structure
 
-| Komponen | Lokasi File | Fungsi |
+| Component | Path | Purpose |
 | :--- | :--- | :--- |
-| **CLI Utama** | `lab.sh` | Entry point `up`, `down`, `status`, `reset`, `run`, `ui`, `bersih` |
-| **Orkestrator Skenario** | `scripts/scenario_runner.py` | Memicu skenario `A`, `N-1`, `I-1`, `I-2`, `I-3`, `P-1`, dan `reset` |
-| **Panel Kontrol Web** | `gui/app.py` | Antarmuka web Flask (`:5000`) untuk menjalankan & memantau skenario |
-| **Script Serangan** | `attacker/mitm_attack.py` | Mengirim paket ARP spoofing/poisoning nyata (`scapy`) |
-| **Endpoint Detection** | `monitor/victim-arp-monitor.sh` | Memantau `ip neigh` pada Victim tiap 0,5 detik → `logs/victim/victim-arp.json` |
-| **Network Detection** | `suricata/suricata.yaml` | Capture `AF_PACKET` pada `eth0` Victim → `logs/suricata/eve.json` |
-| **CDB List Otorisasi** | `config/lists/authorized-mac` & `.cdb` | Daftar tunggal MAC yang diizinkan (baseline + perubahan sah `N-1`) |
-| **Pengelola Otorisasi** | `scripts/register_authorization.py`, `make_cdb.py`, `wazuh_sync_lists.py` | Mendaftarkan MAC sah, mengompilasi `.cdb`, dan sinkronisasi ke Wazuh Manager |
-| **Rule Korelasi SIEM** | `wazuh/rules/arp-ids_rules.xml` | Rule `100501`, `100502`, `100504`, `100530` (korelasi), `100510`–`100512` |
-| **Active Response** | `scripts/arp-isolate.py` | Memutus/memulihkan container penyerang dari `suricata-net` via Docker API |
-| **Verifikasi PCAP** | `scripts/check_pcap_credentials.py` | Mengecek kebocoran kredensial HTTP plaintext pada `mitm.pcap` |
+| **Main CLI** | `lab.sh` | Entry point for `up`, `down`, `status`, `reset`, `run`, `ui`, and cleanup |
+| **Scenario Orchestrator** | `scripts/scenario_runner.py` | Triggers scenarios `A`, `N-1`, `I-1`, `I-2`, `I-3`, `P-1`, and `reset` |
+| **Web Control Panel** | `gui/app.py` | Flask web UI (`:5000`) to run and monitor test scenarios |
+| **Attack Script** | `attacker/mitm_attack.py` | Sends real ARP spoofing/poisoning packets using `scapy` |
+| **Endpoint Detection** | `monitor/victim-arp-monitor.sh` | Polls `ip neigh` on Victim every `0.5 s` -> `logs/victim/victim-arp.json` |
+| **Network Detection** | `suricata/suricata.yaml` | `AF_PACKET` capture on Victim `eth0` -> `logs/suricata/eve.json` |
+| **CDB Authorization List** | `config/lists/authorized-mac` & `.cdb` | Single source of truth for authorized MACs (baseline + `N-1` change) |
+| **Authorization Tooling** | `scripts/register_authorization.py`, `make_cdb.py`, `wazuh_sync_lists.py` | Registers valid MACs, compiles `.cdb`, and syncs to Wazuh Manager |
+| **SIEM Correlation Rules** | `wazuh/rules/arp-ids_rules.xml` | Rules `100501`, `100502`, `100504`, `100530` (correlation), `100510`–`100512` |
+| **Active Response** | `scripts/arp-isolate.py` | Disconnects/reconnects the attacker container from `suricata-net` via Docker API |
+| **PCAP Verification** | `scripts/check_pcap_credentials.py` | Detects plaintext HTTP credential leakage inside `mitm.pcap` |
 
 ---
 
-## 4. Snippet Bukti Teknis Utama
+## 4. Key Technical Evidence
 
-### A. Bukti Endpoint Detection (`monitor/victim-arp-monitor.sh`)
-Membaca langsung tabel ARP kernel Linux (`ip neigh show`) dan membentuk `auth_key` untuk dicocokkan dengan CDB list Wazuh:
+### A. Endpoint Detection (`monitor/victim-arp-monitor.sh`)
+Reads the Linux kernel neighbor table (`ip neigh show`) directly and builds `auth_key` for lookup against the Wazuh CDB list:
 
 ```sh
 line="$(ip neigh show "$service_ip" dev "$interface" 2>/dev/null || true)"
@@ -92,10 +92,10 @@ observed_mac="$(printf '%s\n' "$line" | awk '{
 auth_key="${service_ip}_${observed_clean}"
 ```
 
-### B. Bukti Rule Korelasi & CDB List (`wazuh/rules/arp-ids_rules.xml`)
-- **Rule `100504` (Bukti Jaringan / Suricata):** ARP reply untuk `172.28.0.30` dari MAC selain baseline `:1e`.
-- **Rule `100502` vs `100501` (Bukti Endpoint + CDB):** `100502` jika `auth_key` terdaftar di `etc/lists/authorized-mac` (sah), `100501` jika tidak terdaftar (tidak sah).
-- **Rule `100530` (Korelasi Dua Bukti Lintas Agen dalam 10 detik):**
+### B. Dual-Evidence Correlation & CDB Rules (`wazuh/rules/arp-ids_rules.xml`)
+- **Rule `100504` (Network Evidence / Suricata):** Flags ARP replies claiming `172.28.0.30` from any MAC other than the baseline `:1e`.
+- **Rule `100502` vs `100501` (Endpoint Evidence + CDB):** Triggers `100502` if `auth_key` is listed in `etc/lists/authorized-mac` (authorized), or `100501` if unlisted (unauthorized).
+- **Rule `100530` (Cross-Agent Correlation within 10 seconds):**
 
 ```xml
 <rule id="100530" level="12" frequency="2" timeframe="10">
@@ -103,12 +103,12 @@ auth_key="${service_ip}_${observed_clean}"
   <same_field>arp.src_mac</same_field>
   <different_field>event_type</different_field>
   <global_frequency />
-  <description>Korelasi ARP Spoofing terkonfirmasi (bukti jaringan + endpoint) untuk MAC $(arp.src_mac)</description>
+  <description>Confirmed ARP Spoofing correlation (network + endpoint evidence) for MAC $(arp.src_mac)</description>
 </rule>
 ```
 
-### C. Bukti Perubahan MAC Sah (`scripts/scenario_runner.py`)
-Perubahan MAC sah `N-1` (`02:42:ac:1c:00:1e` → `02:42:ac:1c:00:28`) didaftarkan ke CDB sebelum redeploy `arp-ids-server`:
+### C. Authorized MAC Change Flow (`scripts/scenario_runner.py`)
+In scenario `N-1`, the legitimate MAC change (`02:42:ac:1c:00:1e` -> `02:42:ac:1c:00:28`) is registered into the CDB list before redeploying `arp-ids-server`:
 
 ```python
 def run_scenario_n1(test_id="", service_ip=SERVICE_IP, old_mac=BASELINE_SERVER_MAC, new_mac="02:42:ac:1c:00:28", duration=30, hooks=None):
@@ -119,21 +119,21 @@ def run_scenario_n1(test_id="", service_ip=SERVICE_IP, old_mac=BASELINE_SERVER_M
 
 ---
 
-## 5. Perintah Verifikasi Langsung Saat Demo (Level OS / Container)
+## 5. OS / Container-Level Verification Commands
 
-Untuk membuktikan bahwa serangan dan isolasi benar-benar terjadi di jaringan (bukan sekadar output script):
+Verify directly at the container/OS layer that the attack and automated isolation genuinely occurred:
 
 ```bash
-# 1. Lihat tabel ARP kernel Linux di Host Sah (Victim)
+# 1. Inspect the Linux kernel ARP table on Victim
 docker exec arp-ids-victim ip neigh show
 
-# 2. Verifikasi kredensial tertangkap di PCAP asli (setelah skenario I-1)
+# 2. Verify plaintext credentials captured in the PCAP file (after scenario I-1)
 .venv/bin/python scripts/check_pcap_credentials.py evidence/I-1/<timestamp>/mitm.pcap
 
-# 3. Verifikasi container Penyerang benar-benar terputus dari suricata-net (setelah P-1)
+# 3. Confirm the attacker container was disconnected from suricata-net (after P-1)
 docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' arp-ids-attacker
 ```
 
 ---
 
-> **Catatan Etika Lab:** Kredensial `demo_user / DummyPass123!` dan skrip serangan hanya digunakan pada jaringan Docker lokal terisolasi (`internal: true`) untuk keperluan praktikum/pengujian akademik.
+> **Lab Ethics Notice:** The demo credentials (`demo_user / DummyPass123!`) and attack scripts are intended strictly for isolated local Docker lab environments (`internal: true`) for educational and testing purposes.
